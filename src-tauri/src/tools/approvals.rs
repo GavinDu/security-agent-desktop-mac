@@ -449,7 +449,9 @@ mod tests {
         let mut events = gate.subscribe();
         let ask_gate = gate.clone();
         let ask = tokio::spawn(async move {
-            ask_gate.require_explicit_ask("local__read", "preview").await
+            ask_gate
+                .require_explicit_ask("local__read", "preview")
+                .await
         });
         let request = tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
@@ -458,7 +460,10 @@ mod tests {
         let id = Uuid::parse_str(&request.id).unwrap();
         assert!(gate.pending_snapshot_for_epoch(old).is_err());
         assert!(!gate.resolve_for_epoch(old, id, true));
-        assert_eq!(gate.pending_snapshot_for_epoch(current).unwrap()[0].id, request.id);
+        assert_eq!(
+            gate.pending_snapshot_for_epoch(current).unwrap()[0].id,
+            request.id
+        );
         assert!(gate.resolve_for_epoch(current, id, false));
         assert!(!gate.resolve_for_epoch(current, id, true));
         assert!(ask.await.unwrap().is_err());

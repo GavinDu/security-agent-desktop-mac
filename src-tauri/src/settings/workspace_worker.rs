@@ -1109,7 +1109,9 @@ IFS= read -r line
         let mut legacy_events = legacy.subscribe();
         let legacy_gate = legacy.clone();
         let legacy_ask = tokio::spawn(async move {
-            legacy_gate.require_explicit_ask("other__read", "legacy").await
+            legacy_gate
+                .require_explicit_ask("other__read", "legacy")
+                .await
         });
         let unrelated = tokio::time::timeout(Duration::from_secs(5), legacy_events.recv())
             .await
@@ -1138,7 +1140,9 @@ IFS= read -r line
             worker.submit(Command::Enroll(tx)).unwrap();
             drop(rx);
         }
-        assert!(!lease.resolve(Uuid::parse_str(&unrelated.id).unwrap(), true).unwrap());
+        assert!(!lease
+            .resolve(Uuid::parse_str(&unrelated.id).unwrap(), true)
+            .unwrap());
         assert!(lease.resolve(id, false).unwrap());
         assert!(!lease.resolve(id, true).unwrap());
         let result = tokio::time::timeout(Duration::from_secs(5), run)
@@ -1147,7 +1151,11 @@ IFS= read -r line
             .unwrap();
         assert!(result.is_err());
         assert_eq!(legacy.pending_snapshot().unwrap().len(), 1);
-        assert!(legacy.resolve(Uuid::parse_str(&unrelated.id).unwrap(), false).await);
+        assert!(
+            legacy
+                .resolve(Uuid::parse_str(&unrelated.id).unwrap(), false)
+                .await
+        );
         assert!(legacy_ask.await.unwrap().is_err());
         // Drain the bounded queue before requesting replacement.
         let (tx, rx) = oneshot::channel();
@@ -1179,19 +1187,22 @@ IFS= read -r line
         for _ in 0..65 {
             let ask_gate = gate.clone();
             let task = tokio::spawn(async move {
-                ask_gate.require_explicit_ask("local__read", "preview").await
+                ask_gate
+                    .require_explicit_ask("local__read", "preview")
+                    .await
             });
             let req = tokio::time::timeout(Duration::from_secs(5), observer.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(lease.resolve(Uuid::parse_str(&req.id).unwrap(), false).unwrap());
+            assert!(lease
+                .resolve(Uuid::parse_str(&req.id).unwrap(), false)
+                .unwrap());
             assert!(task.await.unwrap().is_err());
         }
         let ask_gate = gate.clone();
-        let task = tokio::spawn(async move {
-            ask_gate.require_explicit_ask("local__read", "live").await
-        });
+        let task =
+            tokio::spawn(async move { ask_gate.require_explicit_ask("local__read", "live").await });
         let req = tokio::time::timeout(Duration::from_secs(5), observer.recv())
             .await
             .unwrap()
