@@ -947,6 +947,28 @@ IFS= read -r line
         let (provider, server) = cancellation_provider(calls.clone()).await;
         let gate = first.gate();
         let mut events = gate.subscribe();
+        let independent_gate = gate.clone();
+        let independent = tokio::spawn(async move {
+            independent_gate
+                .require_explicit_ask("other__read", "independent")
+                .await
+        });
+        let other = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.tool, "other__read");
+        let (tx, discarded) = oneshot::channel();
+        drop(discarded);
+        worker
+            .submit(Command::Run(
+                session,
+                provider.clone(),
+                "discarded".into(),
+                BTreeSet::from(["local__read".into()]),
+                tx,
+            ))
+            .unwrap();
         let (tx, run) = oneshot::channel();
         worker
             .submit(Command::Run(
@@ -963,16 +985,26 @@ IFS= read -r line
             .unwrap();
         assert_eq!(request.tool, "local__read");
         drop(run);
-        let catalog = tokio::time::timeout(
-            Duration::from_secs(5),
-            worker.planning_catalog(session),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let catalog =
+            tokio::time::timeout(Duration::from_secs(5), worker.planning_catalog(session))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(catalog[0]["function"]["name"], "local__read");
+        let pending = gate.pending_snapshot().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, other.id);
+        assert!(
+            gate.resolve(uuid::Uuid::parse_str(&other.id).unwrap(), false)
+                .await
+        );
+        assert!(independent.await.unwrap().is_err());
         assert!(gate.pending_snapshot().unwrap().is_empty());
-        assert!(!gate.resolve(uuid::Uuid::parse_str(&request.id).unwrap(), true).await);
+        assert!(
+            !gate
+                .resolve(uuid::Uuid::parse_str(&request.id).unwrap(), true)
+                .await
+        );
         assert!(gate.ensure_running().is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!marker.exists());
@@ -1027,7 +1059,10 @@ IFS= read -r line
         let mcp = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        worker.add_http(session, "local".into(), address).await.unwrap();
+        worker
+            .add_http(session, "local".into(), address)
+            .await
+            .unwrap();
         worker
             .set_policy(session, "local__read".into(), McpPolicy::Auto)
             .await
@@ -1054,13 +1089,22 @@ IFS= read -r line
             .unwrap();
         assert!(first.gate().ensure_running().is_ok());
         assert!(worker.planning_catalog(session).await.is_err());
-        assert!(worker.refresh_connector(session, "local".into()).await.is_err());
+        assert!(worker
+            .refresh_connector(session, "local".into())
+            .await
+            .is_err());
         release.notify_one();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
         assert!(first.gate().pending_snapshot().unwrap().is_empty());
-        worker.remove_connector(session, "local".into()).await.unwrap();
-        worker.add_http(session, "local".into(), address).await.unwrap();
+        worker
+            .remove_connector(session, "local".into())
+            .await
+            .unwrap();
+        worker
+            .add_http(session, "local".into(), address)
+            .await
+            .unwrap();
         assert!(worker.planning_catalog(session).await.unwrap().is_empty());
         worker.stop().await.unwrap();
         server.abort();
