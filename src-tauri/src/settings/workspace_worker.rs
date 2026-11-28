@@ -1289,7 +1289,11 @@ IFS= read -r line
                 BTreeSet::new(),
             )
         };
-        let live = request(first.session()).await.unwrap().into_answer().unwrap();
+        let live = request(first.session())
+            .await
+            .unwrap()
+            .into_answer()
+            .unwrap();
         assert_eq!(live.text, "fixture answer");
         assert_eq!(live.confirmed_executions, 0);
         let held = request(first.session()).await.unwrap();
@@ -1304,7 +1308,10 @@ IFS= read -r line
             },
         };
         let second = worker.replace(&first, b).await.unwrap();
-        assert_eq!(held.into_answer().unwrap_err().reason, LoopError::InvalidAuthority);
+        assert_eq!(
+            held.into_answer().unwrap_err().reason,
+            LoopError::InvalidAuthority
+        );
         let denied = synthetic.into_answer().unwrap_err();
         assert_eq!(denied.reason, LoopError::InvalidAuthority);
         assert_eq!(denied.confirmed_executions, 2);
@@ -1312,11 +1319,17 @@ IFS= read -r line
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let held = request(second.session()).await.unwrap();
         second.gate().rotate_after_dispatch().await.unwrap();
-        assert_eq!(held.into_answer().unwrap_err().reason, LoopError::InvalidAuthority);
+        assert_eq!(
+            held.into_answer().unwrap_err().reason,
+            LoopError::InvalidAuthority
+        );
         let third = worker.replace(&second, a).await.unwrap();
         let held = request(third.session()).await.unwrap();
         worker.stop().await.unwrap();
-        assert_eq!(held.into_answer().unwrap_err().reason, LoopError::InvalidAuthority);
+        assert_eq!(
+            held.into_answer().unwrap_err().reason,
+            LoopError::InvalidAuthority
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         server.abort();
     }
