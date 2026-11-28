@@ -697,10 +697,18 @@ async fn serve<S: Store>(
                     let _ = reply.send(host.set_connector_policy(&session, &function, policy));
                 }
             }
-            Command::Run(session, provider, prompt, names, reply) => {
+            Command::Run(session, provider, prompt, names, mut reply) => {
                 if !reply.is_closed() {
-                    let result = host.run_agent(&session, &provider, &prompt, &names).await;
-                    let _ = reply.send(result);
+                    // The owner must not continue an abandoned request. Drop
+                    // the borrowed run future before accepting another command.
+                    let result = tokio::select! {
+                        biased;
+                        _ = reply.closed() => None,
+                        result = host.run_agent(&session, &provider, &prompt, &names) => Some(result),
+                    };
+                    if let Some(result) = result {
+                        let _ = reply.send(result);
+                    }
                 }
             }
             // Retirement continues even if its acknowledgement is canceled.
@@ -1215,6 +1223,228 @@ IFS= read -r line
         assert!(lease.snapshot().is_err());
         assert!(sub.next_snapshot().await.is_err());
         worker.stop().await.unwrap();
+    }
+
+    async fn cancellation_provider(
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (Arc<LocalModelProvider>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            panic!("IPv4")
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/v1/chat/completions", post(move |Json(_): Json<Value>| {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"one","type":"function","function":{"name":"local__read","arguments":"{}"}}]}}]}))
+                }
+            }))).await.unwrap();
+        });
+        (Arc::new(LocalModelProvider::for_test(address)), server)
+    }
+
+    #[tokio::test]
+    async fn abandoned_run_removes_only_its_pending_ask() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let account = worker.enroll().await.unwrap();
+        let first = worker.activate(account).await.unwrap();
+        let session = first.session();
+        let marker = dir.path().join("called");
+        let script = CHILD.replace(
+            "IFS= read -r line || exit 4",
+            "IFS= read -r line || exit 4\nprintf called > \"$1\"",
+        );
+        worker
+            .add_stdio(
+                session,
+                "local".into(),
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    script,
+                    "fixture".into(),
+                    marker.to_str().unwrap().into(),
+                ],
+                "/".into(),
+            )
+            .await
+            .unwrap();
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Ask)
+            .await
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (provider, server) = cancellation_provider(calls.clone()).await;
+        let gate = first.gate();
+        let mut events = gate.subscribe();
+        let independent_gate = gate.clone();
+        let independent = tokio::spawn(async move {
+            independent_gate
+                .require_explicit_ask("other__read", "independent")
+                .await
+        });
+        let other = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.tool, "other__read");
+        let (tx, discarded) = oneshot::channel();
+        drop(discarded);
+        worker
+            .submit(Command::Run(
+                session,
+                provider.clone(),
+                "discarded".into(),
+                BTreeSet::from(["local__read".into()]),
+                tx,
+            ))
+            .unwrap();
+        let (tx, run) = oneshot::channel();
+        worker
+            .submit(Command::Run(
+                session,
+                provider,
+                "question".into(),
+                BTreeSet::from(["local__read".into()]),
+                tx,
+            ))
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.tool, "local__read");
+        drop(run);
+        let catalog =
+            tokio::time::timeout(Duration::from_secs(5), worker.planning_catalog(session))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(catalog[0]["function"]["name"], "local__read");
+        let pending = gate.pending_snapshot().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, other.id);
+        assert!(
+            gate.resolve(uuid::Uuid::parse_str(&other.id).unwrap(), false)
+                .await
+        );
+        assert!(independent.await.unwrap().is_err());
+        assert!(gate.pending_snapshot().unwrap().is_empty());
+        assert!(
+            !gate
+                .resolve(uuid::Uuid::parse_str(&request.id).unwrap(), true)
+                .await
+        );
+        assert!(gate.ensure_running().is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!marker.exists());
+        worker.stop().await.unwrap();
+        assert!(!marker.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn abandoned_admitted_http_call_leaves_owner_poisoned() {
+        use axum::{http::StatusCode, response::IntoResponse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let account = worker.enroll().await.unwrap();
+        let first = worker.activate(account).await.unwrap();
+        let session = first.session();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            panic!("IPv4")
+        };
+        let seen = tool_calls.clone();
+        let signal = entered.clone();
+        let finish = release.clone();
+        let router = Router::new().route("/mcp", post(move |Json(body): Json<Value>| {
+            let seen = seen.clone();
+            let signal = signal.clone();
+            let finish = finish.clone();
+            async move {
+                let id = body["id"].as_u64().unwrap_or_default();
+                match body["method"].as_str().unwrap() {
+                    "initialize" => Json(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}})).into_response(),
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => Json(json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"read","inputSchema":{"type":"object","additionalProperties":false}}]}})).into_response(),
+                    "tools/call" => {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        signal.notify_one();
+                        finish.notified().await;
+                        Json(json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"fixture"}]}})).into_response()
+                    }
+                    _ => panic!("unexpected method"),
+                }
+            }
+        }));
+        let mcp = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        worker
+            .add_http(session, "local".into(), address)
+            .await
+            .unwrap();
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Auto)
+            .await
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (provider, server) = cancellation_provider(calls.clone()).await;
+        let (tx, run) = oneshot::channel();
+        worker
+            .submit(Command::Run(
+                session,
+                provider,
+                "question".into(),
+                BTreeSet::from(["local__read".into()]),
+                tx,
+            ))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        drop(run);
+        tokio::time::timeout(Duration::from_secs(5), worker.accounts())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.gate().ensure_running().is_ok());
+        assert!(worker.planning_catalog(session).await.is_err());
+        assert!(worker
+            .refresh_connector(session, "local".into())
+            .await
+            .is_err());
+        release.notify_one();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+        assert!(first.gate().pending_snapshot().unwrap().is_empty());
+        worker
+            .remove_connector(session, "local".into())
+            .await
+            .unwrap();
+        worker
+            .add_http(session, "local".into(), address)
+            .await
+            .unwrap();
+        assert!(worker.planning_catalog(session).await.unwrap().is_empty());
+        worker.stop().await.unwrap();
+        server.abort();
+        mcp.abort();
     }
 
     #[tokio::test]
