@@ -626,7 +626,7 @@ IFS= read -r line
             "fixture".into(),
             Path::new("/bin/sh"),
             &["-c".into(), script],
-            Path::new("/"),
+            Path::new("/tmp"),
             gate.clone(),
         )
         .await
@@ -640,15 +640,21 @@ IFS= read -r line
             owner.call("fixture__read", json!({"bad":"ok"})).await,
             Err(DiscoveryError::Catalog)
         );
+        let expected_preview: String = serde_json::to_vec(&json!({
+            "executable": "/bin/sh",
+            "working_directory": "/tmp",
+            "tool": "fixture__read",
+            "arguments": {"query": "ok"}
+        }))
+        .unwrap()
+        .iter()
+        .flat_map(|&byte| std::ascii::escape_default(byte))
+        .map(char::from)
+        .collect();
         let deny = async {
             let request = events.recv().await.unwrap();
             assert_eq!(request.tool, "fixture__read");
-            assert!(request.preview.contains("/bin/sh"));
-            assert!(request.preview.contains("working_directory"));
-            assert!(request.preview.contains("fixture__read"));
-            assert!(request.preview.contains("query"));
-            assert!(request.preview.contains("ok"));
-            assert!(!request.preview.contains("notifications/initialized"));
+            assert_eq!(request.preview, expected_preview);
             assert!(
                 gate.resolve(uuid::Uuid::parse_str(&request.id).unwrap(), false)
                     .await
@@ -658,12 +664,7 @@ IFS= read -r line
         assert_eq!(result, Err(DiscoveryError::Catalog));
         let approve = async {
             let request = events.recv().await.unwrap();
-            assert!(request.preview.contains("/bin/sh"));
-            assert!(request.preview.contains("working_directory"));
-            assert!(request.preview.contains("fixture__read"));
-            assert!(request.preview.contains("query"));
-            assert!(request.preview.contains("ok"));
-            assert!(!request.preview.contains("notifications/initialized"));
+            assert_eq!(request.preview, expected_preview);
             assert!(
                 gate.resolve(uuid::Uuid::parse_str(&request.id).unwrap(), true)
                     .await
