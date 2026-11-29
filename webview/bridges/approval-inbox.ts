@@ -87,3 +87,91 @@ export class ApprovalInbox {
     this.invalidate();
   }
 }
+
+const WORKSPACE_APPROVAL = 'security-agent-file://localhost/approval';
+const UNAVAILABLE = 'Workspace approval context changed';
+const validUuid = (value: unknown): value is string =>
+  typeof value === 'string' && value.length === 36 && UUID.test(value);
+
+/** Staged transport: the token is private, tied to one native snapshot.
+ * A caller must explicitly select a displayed ID; no legacy fallback. */
+export class WorkspaceApprovalSnapshot {
+  private readonly remaining: Map<string, ApprovalEvent>;
+  private active = true;
+  private responding = false;
+
+  private constructor(
+    private readonly token: string | null,
+    items: ApprovalEvent[],
+  ) {
+    this.remaining = new Map(items.map(item => [item.id, item]));
+  }
+
+  static async read(
+    prepare: () => Promise<unknown>,
+    fetchResponse: typeof fetch = fetch,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceApprovalSnapshot> {
+    try {
+      if (signal?.aborted) throw new Error(UNAVAILABLE);
+      const ticket = await prepare();
+      if (signal?.aborted || !validUuid(ticket)) throw new Error(UNAVAILABLE);
+      const response = await fetchResponse(WORKSPACE_APPROVAL, {
+        method: 'POST',
+        credentials: 'omit',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'text/plain' },
+        body: ticket,
+        signal,
+      });
+      if (signal?.aborted || !response.ok) throw new Error(UNAVAILABLE);
+      const value: unknown = await response.json();
+      if (signal?.aborted || !value || typeof value !== 'object' ||
+          !('requests' in value) || !('decision_token' in value)) throw new Error(UNAVAILABLE);
+      const items = parseSnapshot(value.requests);
+      const token = value.decision_token;
+      if (!items || (items.length === 0 ? token !== null : !validUuid(token))) {
+        throw new Error(UNAVAILABLE);
+      }
+      const snapshot = new WorkspaceApprovalSnapshot(validUuid(token) ? token : null, items);
+      if (signal) {
+        signal.addEventListener('abort', () => snapshot.invalidate(), { once: true });
+        if (signal.aborted) snapshot.invalidate();
+      }
+      return snapshot;
+    } catch {
+      throw new Error(UNAVAILABLE);
+    }
+  }
+
+  get entries(): ApprovalEvent[] {
+    return this.active ? Array.from(this.remaining.values(), item => ({ ...item })) : [];
+  }
+
+  invalidate(): void {
+    this.active = false;
+    this.remaining.clear();
+  }
+
+  async respond(
+    id: string,
+    allow: boolean,
+    send: (token: string, id: string, allow: boolean) => Promise<unknown>,
+  ): Promise<boolean> {
+    if (!this.active || this.responding || !this.token || !this.remaining.delete(id)) return false;
+    this.responding = true;
+    try {
+      const acknowledged = await send(this.token, id, allow);
+      if (acknowledged !== true || !this.active) {
+        this.invalidate();
+        return false;
+      }
+      return true;
+    } catch {
+      this.invalidate();
+      throw new Error(UNAVAILABLE);
+    } finally {
+      this.responding = false;
+    }
+  }
+}
