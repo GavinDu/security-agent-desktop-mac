@@ -253,7 +253,11 @@ export class WorkspaceApprovalReview {
     this.selected = null;
     const generation = this.generation;
     try {
-      const accepted = await snapshot.respond(request.id, allow, this.send);
+      const accepted = await snapshot.respond(request.id, allow, async (token, id, decision) => {
+        const acknowledged = await this.send(token, id, decision);
+        if (typeof acknowledged !== 'boolean') throw new Error(UNAVAILABLE);
+        return acknowledged;
+      });
       if (generation !== this.generation || this.closed) return 'unknown';
       return accepted ? 'accepted' : 'expired';
     } catch {

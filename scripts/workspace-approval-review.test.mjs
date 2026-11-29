@@ -140,3 +140,13 @@ test('dedicated adapter binds only exact native workspace commands, not the lega
   assert.match(adapter, /invoke<unknown>\('respond_workspace_approval', \{ decisionToken, id, allow \}\)/);
   assert.doesNotMatch(adapter, /'respond_approval'|'list_pending_approvals'|window\.LumoConnectors/);
 });
+
+test('non-boolean acknowledgement is unknown, not confirmed expiration', async () => {
+  for (const value of [undefined, null, 'true', 1]) {
+    const review = new WorkspaceApprovalReview(read, async () => value);
+    await review.refresh();
+    review.select(a.id);
+    assert.equal(await review.respond(true), 'unknown');
+    assert.equal(review.available, false);
+  }
+});
