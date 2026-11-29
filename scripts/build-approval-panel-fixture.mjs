@@ -15,4 +15,30 @@ await build({
   entryPoints: ['scripts/fixtures/native-approval-panel.mjs'],
   bundle: true, target: 'es2022', format: 'iife', platform: 'browser',
   outfile: join(out, 'approval-probe.js'),
+  plugins: [{
+    name: 'fixture-only-native-ack-delay',
+    setup(builder) {
+      // Only the production adapter's import is intercepted. Real IPC still
+      // executes and the Rust fixture independently verifies its waiter.
+      builder.onResolve({ filter: /^@tauri-apps\/api\/core$/ }, args => {
+        if (args.importer.endsWith('/webview/bridges/workspace-approval.ts'))
+          return { path: 'real-ipc-delayed-ack', namespace: 'fixture-ack' };
+      });
+      builder.onLoad({ filter: /.*/, namespace: 'fixture-ack' }, () => ({
+        loader: 'js', resolveDir: process.cwd(),
+        contents: `
+          import { invoke as nativeInvoke } from '@tauri-apps/api/core';
+          let decisions = 0;
+          export async function invoke(command, args) {
+            const result = await nativeInvoke(command, args);
+            if (command === 'respond_workspace_approval' && ++decisions === 2) {
+              if (result !== true) throw Error('fixture native acknowledgement');
+              await new Promise(resolve => setTimeout(resolve, 3400));
+            }
+            return result;
+          }
+        `,
+      }));
+    },
+  }],
 });

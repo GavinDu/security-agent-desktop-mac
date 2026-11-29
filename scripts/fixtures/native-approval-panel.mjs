@@ -56,6 +56,11 @@ window.startApprovalProbe = async () => {
   let stage = 'panel-initial';
   try {
     require(allow.disabled && deny.disabled && select.value === '');
+    stage = 'panel-dormant';
+    refresh.click();
+    await until(() => !refresh.disabled && notice.textContent.startsWith('Workspace unavailable or inactive.'));
+    require(allow.disabled && deny.disabled && select.options.length === 1);
+    require((await post('/approval-probe-activate')).ok);
     stage = 'panel-allow';
     await read(3);
     choose('synthetic approval <b>literal</b>');
@@ -63,7 +68,13 @@ window.startApprovalProbe = async () => {
     stage = 'panel-deny';
     await read(2);
     choose('synthetic approval preview deny');
-    await decide(deny, 'Workspace request denied.');
+    // Fixture shim delays the actual second native acknowledgement, not the Rust decision.
+    deny.click();
+    await until(() => notice.textContent.startsWith('Workspace decision acknowledgment unknown.'));
+    require(refresh.disabled && allow.disabled && deny.disabled);
+    await until(() => !refresh.disabled);
+    require(notice.textContent.startsWith('Workspace decision acknowledgment unknown.'));
+    require(allow.disabled && deny.disabled && select.value === '');
     stage = 'panel-rotate';
     await read(1);
     choose('synthetic approval preview rotate');

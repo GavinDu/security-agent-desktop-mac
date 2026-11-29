@@ -2,9 +2,10 @@
 use super::{native_approval, native_host::NativeFileHost};
 use crate::{
     account_credentials::{CredentialError, Store},
+    tools::approvals::{ApprovalEpoch, ApprovalGate},
     agent::AgentState,
     settings::{
-        workspace_worker::{WorkspaceHost, WorkspaceWorker},
+        workspace_worker::{WorkspaceClient, WorkspaceHost, WorkspaceWorker},
         AgentSettings,
     },
 };
@@ -146,6 +147,47 @@ struct Evidence {
     reload_denied: AtomicBool,
     passed: AtomicBool,
     retained: Mutex<Option<(Uuid, Instant)>>,
+    activation_started: AtomicBool,
+}
+
+type Waiters = Vec<tokio::task::JoinHandle<Result<(), String>>>;
+
+struct FixtureSession {
+    gate: Arc<ApprovalGate>,
+    epoch: ApprovalEpoch,
+    waiters: Option<Waiters>,
+}
+
+async fn activate_fixture(client: &WorkspaceClient, panel: bool) -> FixtureSession {
+    let account = client.enroll().await.unwrap();
+    let signal = client.activate(account).await.unwrap();
+    let gate = signal.gate();
+    let epoch = gate.current_epoch().unwrap();
+    let mut events = gate.subscribe();
+    let mut waiters = Vec::new();
+    for preview in [
+        if panel {
+            "synthetic approval <b>literal</b>"
+        } else {
+            "synthetic approval preview allow"
+        },
+        "synthetic approval preview deny",
+        "synthetic approval preview rotate",
+    ] {
+        let ask_gate = Arc::clone(&gate);
+        waiters.push(tokio::spawn(async move {
+            ask_gate.require_explicit_ask("local__read", preview).await
+        }));
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    FixtureSession {
+        gate,
+        epoch,
+        waiters: Some(waiters),
+    }
 }
 
 pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
@@ -170,46 +212,27 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
         AgentSettings::default(),
     )
     .expect("Create synthetic agent state");
-    let (worker, gate, original_epoch, host, waiters) = tauri::async_runtime::block_on(async {
-        let worker = WorkspaceWorker::start(root.to_owned(), FixtureStore::default())
-            .await
-            .expect("Start isolated workspace");
-        let account = worker.enroll().await.unwrap();
-        let signal = worker.activate(account).await.unwrap();
-        let gate = signal.gate();
-        let epoch = gate.current_epoch().unwrap();
-        let mut events = gate.subscribe();
-        let mut waiters = Vec::new();
-        for preview in [
-            if panel {
-                "synthetic approval <b>literal</b>"
-            } else {
-                "synthetic approval preview allow"
-            },
-            "synthetic approval preview deny",
-            "synthetic approval preview rotate",
-        ] {
-            let ask_gate = Arc::clone(&gate);
-            waiters.push(tokio::spawn(async move {
-                ask_gate.require_explicit_ask("local__read", preview).await
-            }));
-            tokio::time::timeout(Duration::from_secs(5), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
-        }
-        let host = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
-        (worker, gate, epoch, host, waiters)
-    });
+    let worker = tauri::async_runtime::block_on(WorkspaceWorker::start(
+        root.to_owned(),
+        FixtureStore::default(),
+    ))
+    .expect("Start isolated workspace");
+    let initial = if panel {
+        assert!(worker.current_signal().unwrap().is_none());
+        None
+    } else {
+        Some(tauri::async_runtime::block_on(activate_fixture(&worker, false)))
+    };
+    let session = Arc::new(Mutex::new(initial));
+    let host = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
     let evidence = Arc::new(Evidence::default());
     let fixture_evidence = Arc::clone(&evidence);
     let handler_evidence = Arc::clone(&evidence);
     let setup_evidence = Arc::clone(&evidence);
     let handler_host = Arc::clone(&host);
     let setup_host = Arc::clone(&host);
-    let fixture_gate = Arc::clone(&gate);
-    let fixture_waiters = Arc::new(Mutex::new(Some(waiters)));
-    let handler_gate = Arc::clone(&gate);
+    let fixture_session = Arc::clone(&session);
+    let handler_session = Arc::clone(&session);
 
     let app = tauri::Builder::default()
         .manage(state)
@@ -236,16 +259,42 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                         script.clone(),
                     ));
                 }
+                (&Method::POST, "tauri://localhost/approval-probe-activate")
+                    if panel
+                        && trusted(&ctx)
+                        && fixture_evidence.successes.load(Ordering::SeqCst) == 0
+                        && !fixture_evidence.activation_started.swap(true, Ordering::SeqCst) =>
+                {
+                    let client = ctx.app_handle().state::<WorkspaceHost>().client();
+                    let session = Arc::clone(&fixture_session);
+                    tauri::async_runtime::spawn(async move {
+                        let Ok(client) = client else {
+                            responder.respond(reply(
+                                StatusCode::FORBIDDEN,
+                                "text/plain",
+                                Vec::new(),
+                            ));
+                            return;
+                        };
+                        let active = activate_fixture(&client, true).await;
+                        *session.lock().unwrap() = Some(active);
+                        responder.respond(reply(StatusCode::OK, "text/plain", Vec::new()));
+                    });
+                }
                 (&Method::POST, "tauri://localhost/approval-probe-rotate")
                     if trusted(&ctx)
                         && fixture_evidence.successes.load(Ordering::SeqCst) == before_rotation
                         && !fixture_evidence.rotated.load(Ordering::SeqCst) =>
                 {
-                    let gate = Arc::clone(&fixture_gate);
                     let evidence = Arc::clone(&fixture_evidence);
-                    let waiters = fixture_waiters.lock().unwrap().take();
+                    let active = fixture_session.lock().unwrap().as_mut().and_then(|active| {
+                        active
+                            .waiters
+                            .take()
+                            .map(|waiters| (Arc::clone(&active.gate), active.epoch, waiters))
+                    });
                     tauri::async_runtime::spawn(async move {
-                        let Some(waiters) = waiters else {
+                        let Some((gate, original_epoch, waiters)) = active else {
                             responder.respond(reply(
                                 StatusCode::FORBIDDEN,
                                 "text/plain",
@@ -338,9 +387,12 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                                     .try_state::<native_approval::ApprovalTickets>()
                                     .is_some_and(|tickets| tickets.fixture_ticket_live(id))
                         });
-                let gate_live = handler_gate
-                    .current_epoch()
-                    .is_ok_and(|epoch| epoch != original_epoch);
+                let gate_live = handler_session.lock().unwrap().as_ref().is_some_and(|active| {
+                    active
+                        .gate
+                        .current_epoch()
+                        .is_ok_and(|epoch| epoch != active.epoch)
+                });
                 native_approval::redeem(ctx, request, |response| {
                     let status = response.status();
                     if trusted_document && status == StatusCode::OK {
