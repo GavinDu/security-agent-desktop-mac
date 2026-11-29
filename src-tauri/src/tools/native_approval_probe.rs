@@ -149,6 +149,21 @@ struct Evidence {
 }
 
 pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
+    // This mode is compiled only into the isolated fixture, never the app.
+    let panel = std::env::var_os("SECURITY_AGENT_FIXTURE_PANEL").is_some();
+    let (document, script) = if panel {
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/native-approval-panel-fixture");
+        (
+            std::fs::read(assets.join("index.html")).expect("Build fixture HTML"),
+            std::fs::read(assets.join("approval-probe.js")).expect("Build fixture JS"),
+        )
+    } else {
+        (DOCUMENT.as_bytes().to_vec(), SCRIPT.as_bytes().to_vec())
+    };
+    let before_rotation = if panel { 3 } else { 1 };
+    let expected_successes = before_rotation + 1;
+    let expected_denials = if panel { 1 } else { 3 };
     let state = AgentState::new(
         "synthetic-fixture-only".into(),
         "127.0.0.1:8080".parse().unwrap(),
@@ -166,7 +181,11 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
         let mut events = gate.subscribe();
         let mut waiters = Vec::new();
         for preview in [
-            "synthetic approval preview allow",
+            if panel {
+                "synthetic approval <b>literal</b>"
+            } else {
+                "synthetic approval preview allow"
+            },
             "synthetic approval preview deny",
             "synthetic approval preview rotate",
         ] {
@@ -207,19 +226,19 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                     responder.respond(reply(
                         StatusCode::OK,
                         "text/html; charset=utf-8",
-                        DOCUMENT.as_bytes().to_vec(),
+                        document.clone(),
                     ));
                 }
                 (&Method::GET, "tauri://localhost/approval-probe.js") => {
                     responder.respond(reply(
                         StatusCode::OK,
                         "application/javascript",
-                        SCRIPT.as_bytes().to_vec(),
+                        script.clone(),
                     ));
                 }
                 (&Method::POST, "tauri://localhost/approval-probe-rotate")
                     if trusted(&ctx)
-                        && fixture_evidence.successes.load(Ordering::SeqCst) == 1
+                        && fixture_evidence.successes.load(Ordering::SeqCst) == before_rotation
                         && !fixture_evidence.rotated.load(Ordering::SeqCst) =>
                 {
                     let gate = Arc::clone(&fixture_gate);
@@ -273,7 +292,9 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                     });
                 }
                 (&Method::POST, "tauri://localhost/approval-probe-save")
-                    if trusted(&ctx) && fixture_evidence.successes.load(Ordering::SeqCst) == 2 =>
+                    if trusted(&ctx)
+                        && fixture_evidence.successes.load(Ordering::SeqCst)
+                            == expected_successes =>
                 {
                     let parsed = std::str::from_utf8(request.body())
                         .ok()
@@ -366,8 +387,8 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                         nav_host.on_navigation(url)
                     }
                     "tauri://localhost/approval-pass" => {
-                        let ok = nav_evidence.successes.load(Ordering::SeqCst) == 2
-                            && nav_evidence.denials.load(Ordering::SeqCst) >= 3
+                        let ok = nav_evidence.successes.load(Ordering::SeqCst) == expected_successes
+                            && nav_evidence.denials.load(Ordering::SeqCst) >= expected_denials
                             && nav_evidence.rotated.load(Ordering::SeqCst)
                             && nav_evidence.decisions.load(Ordering::SeqCst)
                             && nav_evidence.reload_denied.load(Ordering::SeqCst)
@@ -422,8 +443,12 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
     let code = app.run_return(|_, _| {});
     host.close();
     if code == 0 && evidence.passed.load(Ordering::SeqCst) {
-        println!("approval probe: native preview, replay, rotated epoch and actual reload denial verified");
-        println!("approval probe: actual IPC allow/deny, duplicate and stale decisions verified against Rust waiters");
+        if panel {
+            println!("approval panel probe: bundled DOM decisions, rotation and reload verified");
+        } else {
+            println!("approval probe: native preview, replay, rotated epoch and actual reload denial verified");
+            println!("approval probe: actual IPC allow/deny, duplicate and stale decisions verified against Rust waiters");
+        }
         0
     } else {
         1
