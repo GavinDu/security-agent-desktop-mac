@@ -87,7 +87,15 @@ pub(crate) fn dispatch(
     redeem: impl FnOnce(Uuid, &mut dyn FnMut(Value)) -> Result<(), String>,
     respond: impl FnOnce(Response<Vec<u8>>),
 ) {
-    dispatch_for_path("/redeem", DENIED, webview_label, trusted_document, request, redeem, respond);
+    dispatch_for_path(
+        "/redeem",
+        DENIED,
+        webview_label,
+        trusted_document,
+        request,
+        redeem,
+        respond,
+    );
 }
 
 pub(crate) fn dispatch_approval(

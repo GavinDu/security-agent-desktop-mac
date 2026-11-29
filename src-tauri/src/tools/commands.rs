@@ -91,7 +91,10 @@ pub async fn invoke_tool(
 
 // Only an opaque one-use ticket crosses ordinary IPC, never a preview.
 #[tauri::command]
-pub fn prepare_workspace_approvals(window: WebviewWindow, state: State<'_, Arc<AgentState>>) -> Result<String, String> {
+pub fn prepare_workspace_approvals(
+    window: WebviewWindow,
+    state: State<'_, Arc<AgentState>>,
+) -> Result<String, String> {
     navigation::ensure_privileged_webview(&window)?;
     state.ensure_running()?;
     #[cfg(target_os = "macos")]

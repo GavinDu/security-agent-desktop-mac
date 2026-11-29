@@ -25,11 +25,7 @@ pub(crate) struct ApprovalTickets {
 }
 
 impl ApprovalTickets {
-    fn prepare(
-        &self,
-        document: &NativeFileHost,
-        client: &WorkspaceClient,
-    ) -> Result<Uuid, String> {
+    fn prepare(&self, document: &NativeFileHost, client: &WorkspaceClient) -> Result<Uuid, String> {
         document.with_active_document(|| {
             let mut slot = self.slot.lock().map_err(|_| DENIED)?;
             *slot = None;
@@ -110,22 +106,16 @@ pub(crate) fn redeem(
     let label = ctx.webview_label();
     let app = ctx.app_handle();
     let trusted = label == "main"
-        && app.get_webview_window("main").is_some_and(|window| {
-            crate::navigation::ensure_privileged_webview(&window).is_ok()
-        });
+        && app
+            .get_webview_window("main")
+            .is_some_and(|window| crate::navigation::ensure_privileged_webview(&window).is_ok());
     if let (Some(document), Some(tickets)) = (
         app.try_state::<Arc<NativeFileHost>>(),
         app.try_state::<ApprovalTickets>(),
     ) {
         tickets.dispatch(&document, label, trusted, &request, respond);
     } else {
-        native_route::dispatch_approval(
-            label,
-            false,
-            &request,
-            |_, _| Err(DENIED.into()),
-            respond,
-        );
+        native_route::dispatch_approval(label, false, &request, |_, _| Err(DENIED.into()), respond);
     }
 }
 
@@ -146,7 +136,11 @@ mod tests {
 
     impl Store for Fixture {
         fn read(&self, s: &str, a: &str) -> Result<String, CredentialError> {
-            self.0.borrow().get(&(s.into(), a.into())).cloned().ok_or(CredentialError::Missing)
+            self.0
+                .borrow()
+                .get(&(s.into(), a.into()))
+                .cloned()
+                .ok_or(CredentialError::Missing)
         }
         fn write(&self, s: &str, a: &str, v: &str) -> Result<(), CredentialError> {
             self.0.borrow_mut().insert((s.into(), a.into()), v.into());
@@ -168,12 +162,7 @@ mod tests {
             .unwrap()
     }
 
-    fn check(
-        tickets: &ApprovalTickets,
-        document: &NativeFileHost,
-        id: Uuid,
-        status: StatusCode,
-    ) {
+    fn check(tickets: &ApprovalTickets, document: &NativeFileHost, id: Uuid, status: StatusCode) {
         tickets.dispatch(document, "main", true, &request(id, "/approval"), |reply| {
             assert_eq!(reply.status(), status);
             assert_eq!(reply.headers()["cache-control"], "no-store");
@@ -190,7 +179,8 @@ mod tests {
     async fn approval_ticket_is_one_use_and_bound_to_document_and_original_session() {
         let dir = tempfile::tempdir().unwrap();
         let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
-            .await.unwrap();
+            .await
+            .unwrap();
         let a = worker.enroll().await.unwrap();
         let b = worker.enroll().await.unwrap();
         let registry = Arc::new(ToolRegistry::new(
@@ -209,15 +199,25 @@ mod tests {
         let gate = first.gate();
         let mut events = gate.subscribe();
         let ask = tokio::spawn(async move {
-            gate.require_explicit_ask("local__read", "fixture preview").await
+            gate.require_explicit_ask("local__read", "fixture preview")
+                .await
         });
-        tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
         let old = tickets.prepare(&document, &worker).unwrap();
         let live = tickets.prepare(&document, &worker).unwrap();
         check(&tickets, &document, old, StatusCode::FORBIDDEN);
-        tickets.dispatch(&document, "main", true, &request(live, "/redeem"), |reply| {
-            assert_eq!(reply.status(), StatusCode::FORBIDDEN);
-        });
+        tickets.dispatch(
+            &document,
+            "main",
+            true,
+            &request(live, "/redeem"),
+            |reply| {
+                assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+            },
+        );
         check(&tickets, &document, live, StatusCode::OK);
         check(&tickets, &document, live, StatusCode::FORBIDDEN);
         let expired = tickets.prepare(&document, &worker).unwrap();

@@ -39,9 +39,13 @@ pub fn run() {
         "security-agent-file",
         |ctx, request, responder| {
             if request.uri().path() == "/approval" {
-                tools::native_approval::redeem(ctx, request, |response| responder.respond(response));
+                tools::native_approval::redeem(ctx, request, |response| {
+                    responder.respond(response)
+                });
             } else {
-                tools::native_transport::redeem(ctx, request, |response| responder.respond(response));
+                tools::native_transport::redeem(ctx, request, |response| {
+                    responder.respond(response)
+                });
             }
         },
     );
