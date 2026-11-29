@@ -14,6 +14,7 @@ const DENIED: &[u8] = br#"{"error":"File read authorization changed"}"#;
 /// Require a simple credential-free POST; opaque tickets never enter a URI.
 /// Missing, null, duplicate or unexpected Origin is denied, not normalized.
 fn request_ticket(
+    path: &str,
     webview_label: &str,
     trusted_document: bool,
     request: &Request<Vec<u8>>,
@@ -23,7 +24,7 @@ fn request_ticket(
         || request.method() != Method::POST
         || request.uri().scheme_str() != Some("security-agent-file")
         || request.uri().authority()?.as_str() != "localhost"
-        || request.uri().path_and_query()?.as_str() != "/redeem"
+        || request.uri().path_and_query()?.as_str() != path
         || request.headers().contains_key(header::AUTHORIZATION)
         || request.headers().contains_key(header::COOKIE)
         || request.body().len() != 36
@@ -86,8 +87,46 @@ pub(crate) fn dispatch(
     redeem: impl FnOnce(Uuid, &mut dyn FnMut(Value)) -> Result<(), String>,
     respond: impl FnOnce(Response<Vec<u8>>),
 ) {
-    let Some(ticket) = request_ticket(webview_label, trusted_document, request) else {
-        respond(response(StatusCode::FORBIDDEN, DENIED.to_vec(), false));
+    dispatch_for_path(
+        "/redeem",
+        DENIED,
+        webview_label,
+        trusted_document,
+        request,
+        redeem,
+        respond,
+    );
+}
+
+pub(crate) fn dispatch_approval(
+    webview_label: &str,
+    trusted_document: bool,
+    request: &Request<Vec<u8>>,
+    redeem: impl FnOnce(Uuid, &mut dyn FnMut(Value)) -> Result<(), String>,
+    respond: impl FnOnce(Response<Vec<u8>>),
+) {
+    dispatch_for_path(
+        "/approval",
+        br#"{"error":"Approval context changed"}"#,
+        webview_label,
+        trusted_document,
+        request,
+        redeem,
+        respond,
+    );
+}
+
+fn dispatch_for_path(
+    path: &str,
+    denied: &[u8],
+    webview_label: &str,
+    trusted_document: bool,
+    request: &Request<Vec<u8>>,
+    redeem: impl FnOnce(Uuid, &mut dyn FnMut(Value)) -> Result<(), String>,
+    respond: impl FnOnce(Response<Vec<u8>>),
+) {
+    let Some(ticket) = request_ticket(path, webview_label, trusted_document, request) else {
+        respond(response(StatusCode::FORBIDDEN, denied.to_vec(), false));
         return;
     };
     let mut responder = Some(respond);
@@ -95,14 +134,14 @@ pub(crate) fn dispatch(
         if let Some(respond) = responder.take() {
             let reply = match serde_json::to_vec(&value) {
                 Ok(bytes) => response(StatusCode::OK, bytes, true),
-                Err(_) => response(StatusCode::FORBIDDEN, DENIED.to_vec(), true),
+                Err(_) => response(StatusCode::FORBIDDEN, denied.to_vec(), true),
             };
             respond(reply);
         }
     });
     // Do not expose arbitrary registry/transport errors or raw paths.
     if let Some(respond) = responder {
-        respond(response(StatusCode::FORBIDDEN, DENIED.to_vec(), true));
+        respond(response(StatusCode::FORBIDDEN, denied.to_vec(), true));
     }
 }
 

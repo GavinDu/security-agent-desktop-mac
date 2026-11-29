@@ -83,6 +83,21 @@ impl NativeFileHost {
         }
     }
 
+    /// First-document authority through a bounded synchronous handoff.
+    /// No callback may await, re-enter this host, or defer the responder.
+    pub(crate) fn with_active_document<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let phase = self.phase.lock().map_err(|_| "Document unavailable")?;
+        if *phase != Phase::Active {
+            return Err("Document unavailable".into());
+        }
+        let result = operation();
+        drop(phase);
+        result
+    }
+
     pub(crate) fn close(&self) {
         if let Ok(mut phase) = self.phase.lock() {
             self.close_locked(&mut phase);

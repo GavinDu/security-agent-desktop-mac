@@ -64,7 +64,7 @@ test('WebView distribution is entirely locally bundled', async () => {
 
 test('each privileged Tauri command checks caller window identity and URL before execution', async () => {
   for (const [file, expected] of [
-    ['src-tauri/src/tools/commands.rs', 10],
+    ['src-tauri/src/tools/commands.rs', 11],
     ['src-tauri/src/agent/local_model.rs', 1],
     ['src-tauri/src/vpn/commands.rs', 1],
   ]) {
