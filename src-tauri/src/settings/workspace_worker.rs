@@ -150,13 +150,15 @@ impl WorkspaceApprovalLease {
                     && Arc::ptr_eq(&current.gate, &self.signal.gate)
             })
             .ok_or("Workspace session unavailable")?;
-        let result = current.gate.publish_snapshot_for_epoch(self.epoch, |requests| {
-            publish(WorkspaceApprovalSnapshot {
-                session: self.signal.session,
-                epoch: self.epoch,
-                requests,
-            })
-        });
+        let result = current
+            .gate
+            .publish_snapshot_for_epoch(self.epoch, |requests| {
+                publish(WorkspaceApprovalSnapshot {
+                    session: self.signal.session,
+                    epoch: self.epoch,
+                    requests,
+                })
+            });
         drop(control);
         result
     }
@@ -1228,7 +1230,9 @@ IFS= read -r line
         let mut events = gate.subscribe();
         let ask_gate = gate.clone();
         let ask = tokio::spawn(async move {
-            ask_gate.require_explicit_ask("local__read", "preview").await
+            ask_gate
+                .require_explicit_ask("local__read", "preview")
+                .await
         });
         let request = tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
@@ -1236,21 +1240,30 @@ IFS= read -r line
             .unwrap();
         lease
             .publish(|snapshot| {
+                assert!(lease.client.signal.try_lock().is_err());
                 assert!(snapshot.session == first.session());
                 assert_eq!(snapshot.requests.len(), 1);
                 assert_eq!(snapshot.requests[0].id, request.id);
             })
             .unwrap();
         gate.rotate_after_dispatch().await.unwrap();
-        assert!(lease.publish(|_| panic!("rotated preview published")).is_err());
+        assert!(lease
+            .publish(|_| panic!("rotated preview published"))
+            .is_err());
         assert!(ask.await.unwrap().is_err());
         let rotated = worker.approval_lease(&first).unwrap();
         let second = worker.replace(&first, b).await.unwrap();
-        assert!(rotated.publish(|_| panic!("retired preview published")).is_err());
+        assert!(rotated
+            .publish(|_| panic!("retired preview published"))
+            .is_err());
         let fresh = worker.approval_lease(&second).unwrap();
-        fresh.publish(|snapshot| assert!(snapshot.requests.is_empty())).unwrap();
+        fresh
+            .publish(|snapshot| assert!(snapshot.requests.is_empty()))
+            .unwrap();
         worker.stop().await.unwrap();
-        assert!(fresh.publish(|_| panic!("stopped preview published")).is_err());
+        assert!(fresh
+            .publish(|_| panic!("stopped preview published"))
+            .is_err());
     }
 
     #[tokio::test]
