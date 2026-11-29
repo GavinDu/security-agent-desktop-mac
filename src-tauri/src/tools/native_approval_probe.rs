@@ -171,7 +171,7 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
             "synthetic approval preview rotate",
         ] {
             let ask_gate = Arc::clone(&gate);
-            waiters.push(tauri::async_runtime::spawn(async move {
+            waiters.push(tokio::spawn(async move {
                 ask_gate.require_explicit_ask("local__read", preview).await
             }));
             tokio::time::timeout(Duration::from_secs(5), events.recv())
@@ -244,7 +244,7 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                         let denied =
                             tokio::time::timeout(Duration::from_secs(3), waiters.next().unwrap())
                                 .await
-                                .is_ok_and(|r| r.is_ok_and(|r| r.is_err()));
+                                .is_ok_and(|r| matches!(r, Ok(Err(error)) if error == "Tool invocation denied"));
                         let pending = waiters.next().unwrap();
                         let still_pending = !pending.is_finished()
                             && gate.pending_snapshot().is_ok_and(|items| {
@@ -257,7 +257,7 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                                 .is_ok_and(|epoch| epoch != original_epoch);
                         let canceled = tokio::time::timeout(Duration::from_secs(3), pending)
                             .await
-                            .is_ok_and(|r| r.is_ok_and(|r| r.is_err()));
+                            .is_ok_and(|r| matches!(r, Ok(Err(error)) if error == "Approval channel was closed"));
                         let ok = approved && denied && still_pending && rotated && canceled;
                         evidence.decisions.store(ok, Ordering::SeqCst);
                         evidence.rotated.store(ok, Ordering::SeqCst);
