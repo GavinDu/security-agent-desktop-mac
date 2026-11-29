@@ -152,8 +152,8 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
     // This mode is compiled only into the isolated fixture, never the app.
     let panel = std::env::var_os("SECURITY_AGENT_FIXTURE_PANEL").is_some();
     let (document, script) = if panel {
-        let assets = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/native-approval-panel-fixture");
+        let assets =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/native-approval-panel-fixture");
         (
             std::fs::read(assets.join("index.html")).expect("Build fixture HTML"),
             std::fs::read(assets.join("approval-probe.js")).expect("Build fixture JS"),
