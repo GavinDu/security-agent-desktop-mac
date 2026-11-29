@@ -108,6 +108,30 @@ pub fn prepare_workspace_approvals(
     }
 }
 
+// A decision can only consume an ID from the original published snapshot.
+#[tauri::command]
+pub fn respond_workspace_approval(
+    window: WebviewWindow,
+    state: State<'_, Arc<AgentState>>,
+    decision_token: String,
+    id: String,
+    allow: bool,
+) -> Result<bool, String> {
+    navigation::ensure_privileged_webview(&window)?;
+    state.ensure_running()?;
+    let token = Uuid::parse_str(&decision_token).map_err(|_| "Approval context changed")?;
+    let id = Uuid::parse_str(&id).map_err(|_| "Approval context changed")?;
+    #[cfg(target_os = "macos")]
+    {
+        super::native_approval::resolve(&window, token, id, allow)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, token, id, allow);
+        Err("Approval context changed".into())
+    }
+}
+
 // Never return file bytes through an ordinary Tauri invoke reply.
 #[tauri::command]
 pub async fn prepare_native_file(window: WebviewWindow, call: ToolCall) -> Result<String, String> {
