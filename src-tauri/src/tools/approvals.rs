@@ -96,12 +96,29 @@ impl ApprovalGate {
     /// Never recover poisoned state or publish a snapshot after shutdown.
     /// Only the trusted main native command may expose this metadata.
     pub(crate) fn pending_snapshot(&self) -> Result<Vec<ApprovalRequest>, String> {
+        self.snapshot_for_context(None)
+    }
+
+    pub(crate) fn pending_snapshot_for_epoch(
+        &self,
+        epoch: ApprovalEpoch,
+    ) -> Result<Vec<ApprovalRequest>, String> {
+        self.snapshot_for_context(Some(epoch))
+    }
+
+    fn snapshot_for_context(
+        &self,
+        epoch: Option<ApprovalEpoch>,
+    ) -> Result<Vec<ApprovalRequest>, String> {
         let pending = self
             .pending
             .lock()
             .map_err(|_| "Approval system unavailable")?;
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err("Approval system shutting down".into());
+        }
+        if epoch.is_some_and(|expected| expected != pending.epoch) {
+            return Err("Approval context changed".into());
         }
         let mut snapshot: Vec<_> = pending
             .entries
@@ -394,6 +411,14 @@ impl ApprovalGate {
     }
 
     pub async fn resolve(&self, id: Uuid, allow: bool) -> bool {
+        self.resolve_for_context(None, id, allow)
+    }
+
+    pub(crate) fn resolve_for_epoch(&self, epoch: ApprovalEpoch, id: Uuid, allow: bool) -> bool {
+        self.resolve_for_context(Some(epoch), id, allow)
+    }
+
+    fn resolve_for_context(&self, epoch: Option<ApprovalEpoch>, id: Uuid, allow: bool) -> bool {
         // Native Exit and response delivery share the pending mutex as the
         // linearization point. Never send "allow" after shutdown is committed.
         // Never recover poisoned pending state to authorize tool execution.
@@ -401,6 +426,9 @@ impl ApprovalGate {
             return false;
         };
         if self.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        if epoch.is_some_and(|expected| expected != pending.epoch) {
             return false;
         }
         match pending.entries.remove(&id) {
@@ -413,6 +441,34 @@ impl ApprovalGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stale_epoch_cannot_read_or_consume_current_approval() {
+        let gate = ApprovalGate::new(HashMap::new());
+        let old = gate.current_epoch().unwrap();
+        let current = gate.rotate_after_dispatch().await.unwrap();
+        let mut events = gate.subscribe();
+        let ask_gate = gate.clone();
+        let ask = tokio::spawn(async move {
+            ask_gate
+                .require_explicit_ask("local__read", "preview")
+                .await
+        });
+        let request = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let id = Uuid::parse_str(&request.id).unwrap();
+        assert!(gate.pending_snapshot_for_epoch(old).is_err());
+        assert!(!gate.resolve_for_epoch(old, id, true));
+        assert_eq!(
+            gate.pending_snapshot_for_epoch(current).unwrap()[0].id,
+            request.id
+        );
+        assert!(gate.resolve_for_epoch(current, id, false));
+        assert!(!gate.resolve_for_epoch(current, id, true));
+        assert!(ask.await.unwrap().is_err());
+    }
+
     #[tokio::test]
     async fn authoritative_snapshot_retains_all_live_requests_and_prunes_on_resolution() {
         let gate = ApprovalGate::new(HashMap::new());
