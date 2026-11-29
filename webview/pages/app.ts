@@ -118,8 +118,8 @@ async function updateRoots(roots: string[]): Promise<void> {
     el('settingsNotice').textContent =
       'Directory permission update was not acknowledged. Checking current permissions.';
   } finally {
-    workspacePanel.invalidate();
     rootSnapshots.finishMutation();
+    workspacePanel.invalidate();
     // Read back the actual state after the native call settles, successful
     // or not. A failed readback keeps both controls disabled.
     await refresh();
@@ -208,9 +208,9 @@ async function saveBashPolicy(): Promise<void> {
     el('settingsNotice').textContent =
       'Shell policy update failed; previous confirmed setting retained.';
   } finally {
-    workspacePanel.invalidate();
     policyEpoch += 1;
     bashPolicy.disabled = false;
+    workspacePanel.invalidate();
   }
   // Read the backend's committed policy AND catalog after successful save,
   // never publish a speculative disable and never restore a stale snapshot.
