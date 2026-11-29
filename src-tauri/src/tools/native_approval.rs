@@ -266,19 +266,28 @@ mod tests {
     ) -> Uuid {
         let ticket = tickets.prepare(document, worker).unwrap();
         let mut token = None;
-        tickets.dispatch(document, "main", true, &request(ticket, "/approval"), |reply| {
-            assert_eq!(reply.status(), StatusCode::OK);
-            let value: serde_json::Value = serde_json::from_slice(reply.body()).unwrap();
-            token = Some(Uuid::parse_str(value["decision_token"].as_str().unwrap()).unwrap());
-        });
+        tickets.dispatch(
+            document,
+            "main",
+            true,
+            &request(ticket, "/approval"),
+            |reply| {
+                assert_eq!(reply.status(), StatusCode::OK);
+                let value: serde_json::Value = serde_json::from_slice(reply.body()).unwrap();
+                token = Some(Uuid::parse_str(value["decision_token"].as_str().unwrap()).unwrap());
+            },
+        );
         token.unwrap()
     }
 
-    async fn pending(gate: &Arc<ApprovalGate>) -> (Uuid, tokio::task::JoinHandle<Result<(), String>>) {
+    async fn pending(
+        gate: &Arc<ApprovalGate>,
+    ) -> (Uuid, tokio::task::JoinHandle<Result<(), String>>) {
         let mut events = gate.subscribe();
         let gate = gate.clone();
         let ask = tokio::spawn(async move {
-            gate.require_explicit_ask("local__read", "fixture preview").await
+            gate.require_explicit_ask("local__read", "fixture preview")
+                .await
         });
         let request = tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
@@ -313,7 +322,9 @@ mod tests {
         let (other, legacy_ask) = pending(&legacy).await;
         let token = publish(&tickets, &document, &worker);
         let (hidden, hidden_ask) = pending(&gate).await;
-        assert!(!tickets.resolve(&document, Uuid::new_v4(), one, true).unwrap());
+        assert!(!tickets
+            .resolve(&document, Uuid::new_v4(), one, true)
+            .unwrap());
         assert!(!tickets.resolve(&document, token, other, true).unwrap());
         assert!(!tickets.resolve(&document, token, hidden, true).unwrap());
         assert!(tickets.resolve(&document, token, one, true).unwrap());
@@ -340,7 +351,9 @@ mod tests {
         let second = worker.replace(&first, b).await.unwrap();
         assert!(new_ask.await.unwrap().is_err());
         let (second_id, second_ask) = pending(&second.gate()).await;
-        assert!(!tickets.resolve(&document, replaced, second_id, true).unwrap());
+        assert!(!tickets
+            .resolve(&document, replaced, second_id, true)
+            .unwrap());
         assert!(!tickets.resolve(&document, replaced, new_id, true).unwrap());
         let reload = publish(&tickets, &document, &worker);
         assert!(document.on_navigation(&url));
