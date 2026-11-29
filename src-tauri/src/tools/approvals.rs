@@ -106,6 +106,35 @@ impl ApprovalGate {
         self.snapshot_for_context(Some(epoch))
     }
 
+    /// Trusted bounded synchronous responder only. Hold the pending-map
+    /// lock across actual publication so epoch rotation cannot interleave.
+    /// Never await or re-enter the gate in the callback.
+    pub(crate) fn publish_snapshot_for_epoch<T>(
+        &self,
+        epoch: ApprovalEpoch,
+        publish: impl FnOnce(Vec<ApprovalRequest>) -> T,
+    ) -> Result<T, String> {
+        let pending = self
+            .pending
+            .lock()
+            .map_err(|_| "Approval system unavailable")?;
+        if self.shutting_down.load(Ordering::SeqCst) || pending.epoch != epoch {
+            return Err("Approval context changed".into());
+        }
+        let mut snapshot: Vec<_> = pending
+            .entries
+            .values()
+            .filter(|entry| !entry.sender.is_closed())
+            .map(|entry| entry.request.clone())
+            .collect();
+        snapshot.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        // Admission precedes the responder; retirement drains this lock
+        // before acknowledging. Already admitted publication cannot be undone.
+        let result = publish(snapshot);
+        drop(pending);
+        Ok(result)
+    }
+
     fn snapshot_for_context(
         &self,
         epoch: Option<ApprovalEpoch>,
@@ -441,6 +470,26 @@ impl ApprovalGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn publication_holds_pending_epoch_through_callback() {
+        let gate = ApprovalGate::new(HashMap::new());
+        let epoch = gate.current_epoch().unwrap();
+        gate.publish_snapshot_for_epoch(epoch, |requests| {
+            assert!(requests.is_empty());
+            assert!(gate.pending.try_lock().is_err());
+        })
+        .unwrap();
+        gate.rotate_after_dispatch().await.unwrap();
+        assert!(gate
+            .publish_snapshot_for_epoch(epoch, |_| panic!("stale publication"))
+            .is_err());
+        let epoch = gate.current_epoch().unwrap();
+        gate.cancel_pending_for_shutdown().unwrap();
+        assert!(gate
+            .publish_snapshot_for_epoch(epoch, |_| panic!("terminal publication"))
+            .is_err());
+    }
+
     #[tokio::test]
     async fn stale_epoch_cannot_read_or_consume_current_approval() {
         let gate = ApprovalGate::new(HashMap::new());
