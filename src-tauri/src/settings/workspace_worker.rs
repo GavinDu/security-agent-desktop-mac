@@ -8,7 +8,10 @@ use crate::{
         local_model::LocalModelProvider,
         tool_loop::{LoopAnswer, LoopError, LoopFailure},
     },
-    tools::{approvals::ApprovalGate, mcp_catalog::McpPolicy},
+    tools::{
+        approvals::{ApprovalEpoch, ApprovalGate, ApprovalRequest},
+        mcp_catalog::McpPolicy,
+    },
 };
 use std::{
     collections::BTreeSet,
@@ -16,7 +19,8 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use uuid::Uuid;
 
 const CAPACITY: usize = 4;
 type Reply<T> = oneshot::Sender<Result<T, String>>;
@@ -82,6 +86,76 @@ struct Control {
 pub(crate) struct WorkspaceClient {
     tx: mpsc::WeakSender<Command>,
     signal: Arc<Mutex<Control>>,
+}
+
+/// Trusted in-process approval capability. Cannot be deserialized or
+/// redirected to the newest session, and does not keep the worker alive.
+#[derive(Clone)]
+pub(crate) struct WorkspaceApprovalLease {
+    client: WorkspaceClient,
+    signal: SessionSignal,
+    epoch: ApprovalEpoch,
+}
+
+/// Point-in-time readback, tagged with the original authority. The native
+/// publisher must revalidate before delivery; this is not a delivery lease.
+pub(crate) struct WorkspaceApprovalSnapshot {
+    pub(crate) session: ActiveSession,
+    pub(crate) epoch: ApprovalEpoch,
+    pub(crate) requests: Vec<ApprovalRequest>,
+}
+
+pub(crate) struct WorkspaceApprovalSubscription {
+    lease: WorkspaceApprovalLease,
+    events: broadcast::Receiver<ApprovalRequest>,
+}
+
+impl WorkspaceApprovalLease {
+    pub(crate) fn ensure_current(&self) -> Result<(), String> {
+        self.client.confirm_activation(self.signal.clone())?;
+        self.signal.gate.ensure_epoch(self.epoch)
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<WorkspaceApprovalSnapshot, String> {
+        self.ensure_current()?;
+        let requests = self.signal.gate.pending_snapshot_for_epoch(self.epoch)?;
+        self.ensure_current()?;
+        Ok(WorkspaceApprovalSnapshot {
+            session: self.signal.session,
+            epoch: self.epoch,
+            requests,
+        })
+    }
+
+    pub(crate) fn resolve(&self, id: Uuid, allow: bool) -> Result<bool, String> {
+        self.ensure_current()?;
+        Ok(self.signal.gate.resolve_for_epoch(self.epoch, id, allow))
+    }
+
+    pub(crate) fn subscribe(&self) -> Result<WorkspaceApprovalSubscription, String> {
+        self.ensure_current()?;
+        let events = self.signal.gate.subscribe();
+        self.ensure_current()?;
+        Ok(WorkspaceApprovalSubscription {
+            lease: self.clone(),
+            events,
+        })
+    }
+}
+
+impl WorkspaceApprovalSubscription {
+    /// Events are wake hints, never authority or raw UI payload. A lagged
+    /// receiver recovers from the bounded map. A bounded idle wait also
+    /// notices retirement even though a retained gate keeps the sender alive.
+    pub(crate) async fn next_snapshot(&mut self) -> Result<WorkspaceApprovalSnapshot, String> {
+        self.lease.ensure_current()?;
+        match tokio::time::timeout(std::time::Duration::from_secs(5), self.events.recv()).await {
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                Err("Workspace approval subscription closed".into())
+            }
+            _ => self.lease.snapshot(),
+        }
+    }
 }
 
 pub(crate) struct WorkspaceWorker {
@@ -241,6 +315,21 @@ impl WorkspaceClient {
         self.submit(Command::Replace(expected.session, target, tx))?;
         let next = receive(rx).await?;
         self.confirm_activation(next)
+    }
+
+    pub(crate) fn approval_lease(
+        &self,
+        expected: &SessionSignal,
+    ) -> Result<WorkspaceApprovalLease, String> {
+        let signal = self.confirm_activation(expected.clone())?;
+        let epoch = signal.gate.current_epoch()?;
+        let lease = WorkspaceApprovalLease {
+            client: self.clone(),
+            signal,
+            epoch,
+        };
+        lease.ensure_current()?;
+        Ok(lease)
     }
 
     fn confirm_activation(&self, next: SessionSignal) -> Result<SessionSignal, String> {
@@ -985,6 +1074,155 @@ IFS= read -r line
             .unwrap();
         assert!(restarted.current_signal().unwrap().is_none());
         restarted.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn trusted_approval_lease_resolves_while_worker_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let a = worker.enroll().await.unwrap();
+        let b = worker.enroll().await.unwrap();
+        let first = worker.activate(a).await.unwrap();
+        let session = first.session();
+        worker
+            .add_stdio(
+                session,
+                "local".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), CHILD.into()],
+                "/".into(),
+            )
+            .await
+            .unwrap();
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Ask)
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            panic!("IPv4")
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(listener,Router::new().route("/v1/chat/completions",post(|Json(_):Json<Value>|async {
+                Json(json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"one","type":"function","function":{"name":"local__read","arguments":"{}"}}]}}]}))
+            }))).await.unwrap();
+        });
+        let provider = Arc::new(LocalModelProvider::for_test(address));
+        let gate = first.gate();
+        let lease = worker.approval_lease(&first).unwrap();
+        let mut events = lease.subscribe().unwrap();
+        let legacy = ApprovalGate::new(HashMap::new());
+        let mut legacy_events = legacy.subscribe();
+        let legacy_gate = legacy.clone();
+        let legacy_ask = tokio::spawn(async move {
+            legacy_gate
+                .require_explicit_ask("other__read", "legacy")
+                .await
+        });
+        let unrelated = tokio::time::timeout(Duration::from_secs(5), legacy_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (tx, run) = oneshot::channel();
+        worker
+            .submit(Command::Run(
+                session,
+                provider,
+                "question".into(),
+                BTreeSet::from(["local__read".into()]),
+                tx,
+            ))
+            .unwrap();
+        let snapshot = events.next_snapshot().await.unwrap();
+        assert!(snapshot.session == session);
+        assert!(snapshot.epoch == gate.current_epoch().unwrap());
+        assert_eq!(snapshot.requests.len(), 1);
+        let request = &snapshot.requests[0];
+        assert_eq!(request.tool, "local__read");
+        let id = Uuid::parse_str(&request.id).unwrap();
+        // The worker is blocked on Ask. The resolver must not enqueue.
+        for _ in 0..CAPACITY {
+            let (tx, rx) = oneshot::channel();
+            worker.submit(Command::Enroll(tx)).unwrap();
+            drop(rx);
+        }
+        assert!(!lease
+            .resolve(Uuid::parse_str(&unrelated.id).unwrap(), true)
+            .unwrap());
+        assert!(lease.resolve(id, false).unwrap());
+        assert!(!lease.resolve(id, true).unwrap());
+        let result = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err());
+        assert_eq!(legacy.pending_snapshot().unwrap().len(), 1);
+        assert!(
+            legacy
+                .resolve(Uuid::parse_str(&unrelated.id).unwrap(), false)
+                .await
+        );
+        assert!(legacy_ask.await.unwrap().is_err());
+        // Drain the bounded queue before requesting replacement.
+        let (tx, rx) = oneshot::channel();
+        worker.tx.send(Command::Accounts(tx)).await.unwrap();
+        receive(rx).await.unwrap();
+        let second = worker.replace(&first, b).await.unwrap();
+        assert!(lease.snapshot().is_err());
+        assert!(lease.resolve(id, true).is_err());
+        assert!(worker.approval_lease(&first).is_err());
+        let fresh = worker.approval_lease(&second).unwrap();
+        assert!(fresh.snapshot().unwrap().requests.is_empty());
+        worker.stop().await.unwrap();
+        assert!(fresh.snapshot().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn trusted_approval_subscription_recovers_lag_and_rejects_rotated_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let account = worker.enroll().await.unwrap();
+        let first = worker.activate(account).await.unwrap();
+        let gate = first.gate();
+        let lease = worker.approval_lease(&first).unwrap();
+        let mut sub = lease.subscribe().unwrap();
+        let mut observer = gate.subscribe();
+        for _ in 0..65 {
+            let ask_gate = gate.clone();
+            let task = tokio::spawn(async move {
+                ask_gate
+                    .require_explicit_ask("local__read", "preview")
+                    .await
+            });
+            let req = tokio::time::timeout(Duration::from_secs(5), observer.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(lease
+                .resolve(Uuid::parse_str(&req.id).unwrap(), false)
+                .unwrap());
+            assert!(task.await.unwrap().is_err());
+        }
+        let ask_gate = gate.clone();
+        let task =
+            tokio::spawn(async move { ask_gate.require_explicit_ask("local__read", "live").await });
+        let req = tokio::time::timeout(Duration::from_secs(5), observer.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot = sub.next_snapshot().await.unwrap();
+        assert_eq!(snapshot.requests.len(), 1);
+        assert_eq!(snapshot.requests[0].id, req.id);
+        gate.rotate_after_dispatch().await.unwrap();
+        assert!(task.await.unwrap().is_err());
+        assert!(lease.snapshot().is_err());
+        assert!(sub.next_snapshot().await.is_err());
+        worker.stop().await.unwrap();
     }
 
     async fn cancellation_provider(
