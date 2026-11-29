@@ -48,3 +48,6 @@ pub(crate) mod mcp_http;
 // Trusted session-owned mixed transport registry; no production route.
 #[allow(dead_code)]
 pub(crate) mod mcp_session;
+
+#[cfg(all(target_os = "macos", feature = "native-webkit-fixture"))]
+pub(crate) mod native_approval_probe;

@@ -25,6 +25,19 @@ pub(crate) struct ApprovalTickets {
 }
 
 impl ApprovalTickets {
+    // Fixture-only evidence: verify the actual retained slot and lease,
+    // rather than inferring expiry from a timestamp taken after issuance.
+    #[cfg(all(target_os = "macos", feature = "native-webkit-fixture"))]
+    pub(crate) fn fixture_ticket_live(&self, id: Uuid) -> bool {
+        self.slot.lock().is_ok_and(|slot| {
+            slot.as_ref().is_some_and(|ticket| {
+                ticket.id == id
+                    && Instant::now() < ticket.expires
+                    && ticket.lease.ensure_current().is_ok()
+            })
+        })
+    }
+
     fn prepare(&self, document: &NativeFileHost, client: &WorkspaceClient) -> Result<Uuid, String> {
         document.with_active_document(|| {
             let mut slot = self.slot.lock().map_err(|_| DENIED)?;
