@@ -89,6 +89,22 @@ pub async fn invoke_tool(
     invoke_native_tool(&state.registry, call).await
 }
 
+// Only an opaque one-use ticket crosses ordinary IPC, never a preview.
+#[tauri::command]
+pub fn prepare_workspace_approvals(window: WebviewWindow, state: State<'_, Arc<AgentState>>) -> Result<String, String> {
+    navigation::ensure_privileged_webview(&window)?;
+    state.ensure_running()?;
+    #[cfg(target_os = "macos")]
+    {
+        super::native_approval::prepare(&window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Err("Approval context changed".into())
+    }
+}
+
 // Never return file bytes through an ordinary Tauri invoke reply.
 #[tauri::command]
 pub async fn prepare_native_file(window: WebviewWindow, call: ToolCall) -> Result<String, String> {

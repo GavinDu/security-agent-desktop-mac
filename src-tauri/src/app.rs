@@ -38,7 +38,11 @@ pub fn run() {
     let builder = builder.register_asynchronous_uri_scheme_protocol(
         "security-agent-file",
         |ctx, request, responder| {
-            tools::native_transport::redeem(ctx, request, |response| responder.respond(response));
+            if request.uri().path() == "/approval" {
+                tools::native_approval::redeem(ctx, request, |response| responder.respond(response));
+            } else {
+                tools::native_transport::redeem(ctx, request, |response| responder.respond(response));
+            }
         },
     );
     builder
@@ -47,6 +51,7 @@ pub fn run() {
             tools::commands::get_agent_settings,
             tools::commands::invoke_tool,
             tools::commands::prepare_native_file,
+            tools::commands::prepare_workspace_approvals,
             tools::commands::get_agent_status,
             agent::local_model::chat_text,
             tools::commands::respond_approval,
@@ -124,6 +129,7 @@ pub fn run() {
                         .map_err(std::io::Error::other)?;
                 // No account activation, migration, or public workspace command.
                 app.manage(WorkspaceHost::new(worker));
+                app.manage(tools::native_approval::ApprovalTickets::default());
             }
 
             // Tauri's default auto-created window lacks a navigation hook.
