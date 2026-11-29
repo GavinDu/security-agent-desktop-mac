@@ -56,6 +56,7 @@ pub fn run() {
             tools::commands::invoke_tool,
             tools::commands::prepare_native_file,
             tools::commands::prepare_workspace_approvals,
+            tools::commands::respond_workspace_approval,
             tools::commands::get_agent_status,
             agent::local_model::chat_text,
             tools::commands::respond_approval,

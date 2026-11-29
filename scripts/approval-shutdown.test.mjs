@@ -46,10 +46,11 @@ test('shutdown and late approval cannot resurrect an old UUID (#208)', async () 
 test('dormant workspace worker belongs only to trusted native lifecycle (#322)', async () => {
   const app = await readFile('src-tauri/src/app.rs', 'utf8');
   const invokes = app.slice(app.indexOf('.invoke_handler('), app.indexOf('.on_window_event('));
-  // Exactly one new readback-ticket command; no workspace activation, mutation,
-  // direct preview or execution command may be registered.
+  // Only exact preview-ticket and decision commands; no activation, direct
+  // preview or execution command may be registered.
   assert.match(invokes, /tools::commands::prepare_workspace_approvals,/);
-  assert.doesNotMatch(invokes.replace('tools::commands::prepare_workspace_approvals,', ''), /workspace|enroll|activate/i);
+  assert.match(invokes, /tools::commands::respond_workspace_approval,/);
+  assert.doesNotMatch(invokes.replace('tools::commands::prepare_workspace_approvals,', '').replace('tools::commands::respond_workspace_approval,', ''), /workspace|enroll|activate/i);
   const commands = await readFile('src-tauri/src/tools/commands.rs', 'utf8');
   const prepare = commands.slice(commands.indexOf('pub fn prepare_workspace_approvals('), commands.indexOf('// Never return file bytes'));
   assert.match(prepare, /Result<String, String>/);
@@ -58,6 +59,9 @@ test('dormant workspace worker belongs only to trusted native lifecycle (#322)',
   assert.match(prepare, /native_approval::prepare\(&window\)/);
   const native = await readFile('src-tauri/src/tools/native_approval.rs', 'utf8');
   assert.match(native, /ticket\.lease\.publish\(/);
+  assert.match(native, /current\.remaining\.remove\(&id\)/);
+  assert.match(native, /current\.lease\.resolve\(id, allow\)/);
+  assert.match(commands, /native_approval::resolve\(&window, token, id, allow\)/);
   assert.match(native, /document\.with_active_document\(/);
   assert.doesNotMatch(native.split('#[cfg(test)]')[0], /\.activate\(|\.enroll\(|\.run\(|state\.gate/);
   const setup = app.slice(app.indexOf('.setup('), app.indexOf('.build(tauri::generate_context'));

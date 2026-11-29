@@ -3,6 +3,7 @@ use super::{native_host::NativeFileHost, native_route};
 use crate::settings::workspace_worker::{WorkspaceApprovalLease, WorkspaceClient};
 use axum::http::{Request, Response};
 use std::{
+    collections::BTreeSet,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -10,6 +11,7 @@ use uuid::Uuid;
 
 const DENIED: &str = "Approval context changed";
 const TTL: Duration = Duration::from_secs(10);
+const DECISION_TTL: Duration = Duration::from_secs(30);
 
 struct Ticket {
     id: Uuid,
@@ -17,11 +19,19 @@ struct Ticket {
     lease: WorkspaceApprovalLease,
 }
 
+struct Presentation {
+    token: Uuid,
+    expires: Instant,
+    lease: WorkspaceApprovalLease,
+    remaining: BTreeSet<Uuid>,
+}
+
 /// One bounded slot per process. Preparing a replacement invalidates the old
 /// ticket; unknown tickets do not consume the current slot.
 #[derive(Default)]
 pub(crate) struct ApprovalTickets {
     slot: Mutex<Option<Ticket>>,
+    presented: Mutex<Option<Presentation>>,
 }
 
 impl ApprovalTickets {
@@ -54,6 +64,38 @@ impl ApprovalTickets {
         })
     }
 
+    fn resolve(
+        &self,
+        document: &NativeFileHost,
+        token: Uuid,
+        id: Uuid,
+        allow: bool,
+    ) -> Result<bool, String> {
+        document.with_active_document(|| {
+            let mut presented = self.presented.lock().map_err(|_| DENIED)?;
+            let Some(current) = presented.as_mut() else {
+                return Ok(false);
+            };
+            if current.token != token {
+                return Ok(false);
+            }
+            if Instant::now() >= current.expires {
+                *presented = None;
+                return Ok(false);
+            }
+            if !current.remaining.remove(&id) {
+                return Ok(false);
+            }
+            // Consume before attempting the exact original lease. Even a
+            // failed/stale gate response cannot be retried on another gate.
+            let result = current.lease.resolve(id, allow).unwrap_or(false);
+            if current.remaining.is_empty() {
+                *presented = None;
+            }
+            Ok(result)
+        })
+    }
+
     fn dispatch(
         &self,
         document: &NativeFileHost,
@@ -76,12 +118,36 @@ impl ApprovalTickets {
                     if Instant::now() >= ticket.expires {
                         return Err(DENIED.into());
                     }
-                    ticket.lease.publish(|snapshot| {
-                        // Only the original lease can supply the data. No
-                        // caller-selected account or raw epoch crosses IPC.
-                        let value = serde_json::json!({ "requests": snapshot.requests });
-                        handoff(value);
-                    })?;
+                    let mut presented = self.presented.lock().map_err(|_| DENIED)?;
+                    *presented = None;
+                    let lease = ticket.lease.clone();
+                    ticket.lease.publish(|snapshot| -> Result<(), String> {
+                        // Authority is issued only for the exact published IDs.
+                        // Never re-enter the workspace or gate in this callback.
+                        let remaining = snapshot
+                            .requests
+                            .iter()
+                            .map(|request| Uuid::parse_str(&request.id).map_err(|_| DENIED))
+                            .collect::<Result<BTreeSet<_>, _>>()?;
+                        let token = if remaining.is_empty() {
+                            None
+                        } else {
+                            let token = Uuid::new_v4();
+                            *presented = Some(Presentation {
+                                token,
+                                expires: Instant::now() + DECISION_TTL,
+                                lease,
+                                remaining,
+                            });
+                            Some(token)
+                        };
+                        handoff(serde_json::json!({
+                            "requests": snapshot.requests,
+                            "decision_token": token,
+                        }));
+                        Ok(())
+                    })??;
+                    drop(presented);
                     drop(slot);
                     Ok(())
                 })
@@ -105,6 +171,24 @@ pub(crate) fn prepare(window: &tauri::WebviewWindow) -> Result<String, String> {
     tickets
         .prepare(&document, &client)
         .map(|id| id.to_string())
+        .map_err(|_| DENIED.into())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn resolve(
+    window: &tauri::WebviewWindow,
+    token: Uuid,
+    id: Uuid,
+    allow: bool,
+) -> Result<bool, String> {
+    use std::sync::Arc;
+    use tauri::Manager;
+    crate::navigation::ensure_privileged_webview(window).map_err(|_| DENIED)?;
+    let app = window.app_handle();
+    let document = app.try_state::<Arc<NativeFileHost>>().ok_or(DENIED)?;
+    let tickets = app.try_state::<ApprovalTickets>().ok_or(DENIED)?;
+    tickets
+        .resolve(&document, token, id, allow)
         .map_err(|_| DENIED.into())
 }
 
@@ -186,6 +270,110 @@ mod tests {
                 assert!(!String::from_utf8_lossy(reply.body()).contains("fixture preview"));
             }
         });
+    }
+
+    fn publish(
+        tickets: &ApprovalTickets,
+        document: &NativeFileHost,
+        worker: &WorkspaceWorker,
+    ) -> Uuid {
+        let ticket = tickets.prepare(document, worker).unwrap();
+        let mut token = None;
+        tickets.dispatch(
+            document,
+            "main",
+            true,
+            &request(ticket, "/approval"),
+            |reply| {
+                assert_eq!(reply.status(), StatusCode::OK);
+                let value: serde_json::Value = serde_json::from_slice(reply.body()).unwrap();
+                token = Some(Uuid::parse_str(value["decision_token"].as_str().unwrap()).unwrap());
+            },
+        );
+        token.unwrap()
+    }
+
+    async fn pending(
+        gate: &Arc<ApprovalGate>,
+    ) -> (Uuid, tokio::task::JoinHandle<Result<(), String>>) {
+        let mut events = gate.subscribe();
+        let gate = gate.clone();
+        let ask = tokio::spawn(async move {
+            gate.require_explicit_ask("local__read", "fixture preview")
+                .await
+        });
+        let request = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        (Uuid::parse_str(&request.id).unwrap(), ask)
+    }
+
+    #[tokio::test]
+    async fn decisions_consume_only_displayed_ids_in_original_document_and_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let a = worker.enroll().await.unwrap();
+        let b = worker.enroll().await.unwrap();
+        let legacy = ApprovalGate::new(HashMap::new());
+        let registry = Arc::new(ToolRegistry::new(
+            ToolRegistry::canonical_roots(&[]).unwrap(),
+            legacy.clone(),
+        ));
+        let document = NativeFileHost::new(registry);
+        let tickets = ApprovalTickets::default();
+        let url = Url::parse("tauri://localhost/index.html").unwrap();
+        assert!(document.on_navigation(&url));
+        document.on_page_load("main", &url, PageLoadEvent::Started);
+        document.on_page_load("main", &url, PageLoadEvent::Finished);
+        let first = worker.activate(a).await.unwrap();
+        let gate = first.gate();
+        let (one, approve) = pending(&gate).await;
+        let (two, deny) = pending(&gate).await;
+        let (other, legacy_ask) = pending(&legacy).await;
+        let token = publish(&tickets, &document, &worker);
+        let (hidden, hidden_ask) = pending(&gate).await;
+        assert!(!tickets
+            .resolve(&document, Uuid::new_v4(), one, true)
+            .unwrap());
+        assert!(!tickets.resolve(&document, token, other, true).unwrap());
+        assert!(!tickets.resolve(&document, token, hidden, true).unwrap());
+        assert!(tickets.resolve(&document, token, one, true).unwrap());
+        assert!(!tickets.resolve(&document, token, one, true).unwrap());
+        assert!(tickets.resolve(&document, token, two, false).unwrap());
+        assert!(approve.await.unwrap().is_ok());
+        assert!(deny.await.unwrap().is_err());
+        assert_eq!(legacy.pending_snapshot().unwrap().len(), 1);
+        assert!(legacy.resolve(other, false).await);
+        assert!(legacy_ask.await.unwrap().is_err());
+
+        let old = publish(&tickets, &document, &worker);
+        let fresh = publish(&tickets, &document, &worker);
+        assert!(!tickets.resolve(&document, old, hidden, true).unwrap());
+        tickets.presented.lock().unwrap().as_mut().unwrap().expires = Instant::now();
+        assert!(!tickets.resolve(&document, fresh, hidden, true).unwrap());
+        let stale = publish(&tickets, &document, &worker);
+        gate.rotate_after_dispatch().await.unwrap();
+        assert!(hidden_ask.await.unwrap().is_err());
+        let (new_id, new_ask) = pending(&gate).await;
+        assert!(!tickets.resolve(&document, stale, new_id, true).unwrap());
+        assert!(!tickets.resolve(&document, stale, hidden, true).unwrap());
+        let replaced = publish(&tickets, &document, &worker);
+        let second = worker.replace(&first, b).await.unwrap();
+        assert!(new_ask.await.unwrap().is_err());
+        let (second_id, second_ask) = pending(&second.gate()).await;
+        assert!(!tickets
+            .resolve(&document, replaced, second_id, true)
+            .unwrap());
+        assert!(!tickets.resolve(&document, replaced, new_id, true).unwrap());
+        let reload = publish(&tickets, &document, &worker);
+        assert!(document.on_navigation(&url));
+        assert!(tickets.resolve(&document, reload, second_id, true).is_err());
+        assert_eq!(second.gate().pending_snapshot().unwrap().len(), 1);
+        worker.stop().await.unwrap();
+        assert!(second_ask.await.unwrap().is_err());
     }
 
     #[tokio::test]
