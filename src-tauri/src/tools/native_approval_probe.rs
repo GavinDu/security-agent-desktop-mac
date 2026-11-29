@@ -2,12 +2,12 @@
 use super::{native_approval, native_host::NativeFileHost};
 use crate::{
     account_credentials::{CredentialError, Store},
-    tools::approvals::{ApprovalEpoch, ApprovalGate},
     agent::AgentState,
     settings::{
         workspace_worker::{WorkspaceClient, WorkspaceHost, WorkspaceWorker},
         AgentSettings,
     },
+    tools::approvals::{ApprovalEpoch, ApprovalGate},
 };
 use std::{
     cell::RefCell,
@@ -221,7 +221,9 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
         assert!(worker.current_signal().unwrap().is_none());
         None
     } else {
-        Some(tauri::async_runtime::block_on(activate_fixture(&worker, false)))
+        Some(tauri::async_runtime::block_on(activate_fixture(
+            &worker, false,
+        )))
     };
     let session = Arc::new(Mutex::new(initial));
     let host = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
