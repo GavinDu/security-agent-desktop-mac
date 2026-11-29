@@ -227,27 +227,37 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                     let waiters = fixture_waiters.lock().unwrap().take();
                     tauri::async_runtime::spawn(async move {
                         let Some(waiters) = waiters else {
-                            responder.respond(reply(StatusCode::FORBIDDEN, "text/plain", Vec::new()));
+                            responder.respond(reply(
+                                StatusCode::FORBIDDEN,
+                                "text/plain",
+                                Vec::new(),
+                            ));
                             return;
                         };
                         let mut waiters = waiters.into_iter();
                         // Observe actual waiter results before rotation can
                         // cancel the retained Ask and mask a failed decision.
-                        let approved = tokio::time::timeout(
-                            Duration::from_secs(3), waiters.next().unwrap()
-                        ).await.is_ok_and(|r| r.is_ok_and(|r| r.is_ok()));
-                        let denied = tokio::time::timeout(
-                            Duration::from_secs(3), waiters.next().unwrap()
-                        ).await.is_ok_and(|r| r.is_ok_and(|r| r.is_err()));
+                        let approved =
+                            tokio::time::timeout(Duration::from_secs(3), waiters.next().unwrap())
+                                .await
+                                .is_ok_and(|r| r.is_ok_and(|r| r.is_ok()));
+                        let denied =
+                            tokio::time::timeout(Duration::from_secs(3), waiters.next().unwrap())
+                                .await
+                                .is_ok_and(|r| r.is_ok_and(|r| r.is_err()));
                         let pending = waiters.next().unwrap();
                         let still_pending = !pending.is_finished()
                             && gate.pending_snapshot().is_ok_and(|items| {
-                                items.len() == 1 && items[0].preview == "synthetic approval preview rotate"
+                                items.len() == 1
+                                    && items[0].preview == "synthetic approval preview rotate"
                             });
                         let rotated = gate.rotate_after_dispatch().await.is_ok()
-                            && gate.current_epoch().is_ok_and(|epoch| epoch != original_epoch);
+                            && gate
+                                .current_epoch()
+                                .is_ok_and(|epoch| epoch != original_epoch);
                         let canceled = tokio::time::timeout(Duration::from_secs(3), pending)
-                            .await.is_ok_and(|r| r.is_ok_and(|r| r.is_err()));
+                            .await
+                            .is_ok_and(|r| r.is_ok_and(|r| r.is_err()));
                         let ok = approved && denied && still_pending && rotated && canceled;
                         evidence.decisions.store(ok, Ordering::SeqCst);
                         evidence.rotated.store(ok, Ordering::SeqCst);
