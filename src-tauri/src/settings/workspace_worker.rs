@@ -127,6 +127,42 @@ impl WorkspaceApprovalLease {
         })
     }
 
+    /// Actual synchronous responder boundary, not an IPC return value.
+    /// Lock order matches replacement: workspace control, then gate.
+    /// The callback must be bounded and must not re-enter either lock.
+    pub(crate) fn publish<T>(
+        &self,
+        publish: impl FnOnce(WorkspaceApprovalSnapshot) -> T,
+    ) -> Result<T, String> {
+        let control = self
+            .client
+            .signal
+            .lock()
+            .map_err(|_| "Workspace signal unavailable")?;
+        if control.stopping {
+            return Err("Workspace worker stopping".into());
+        }
+        let current = control
+            .active
+            .as_ref()
+            .filter(|current| {
+                current.session == self.signal.session
+                    && Arc::ptr_eq(&current.gate, &self.signal.gate)
+            })
+            .ok_or("Workspace session unavailable")?;
+        let result = current
+            .gate
+            .publish_snapshot_for_epoch(self.epoch, |requests| {
+                publish(WorkspaceApprovalSnapshot {
+                    session: self.signal.session,
+                    epoch: self.epoch,
+                    requests,
+                })
+            });
+        drop(control);
+        result
+    }
+
     pub(crate) fn resolve(&self, id: Uuid, allow: bool) -> Result<bool, String> {
         self.ensure_current()?;
         Ok(self.signal.gate.resolve_for_epoch(self.epoch, id, allow))
@@ -1220,6 +1256,56 @@ IFS= read -r line
         worker.stop().await.unwrap();
         assert!(fresh.snapshot().is_err());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn approval_publication_rejects_stale_and_retired_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let a = worker.enroll().await.unwrap();
+        let b = worker.enroll().await.unwrap();
+        let first = worker.activate(a).await.unwrap();
+        let lease = worker.approval_lease(&first).unwrap();
+        let gate = first.gate();
+        let mut events = gate.subscribe();
+        let ask_gate = gate.clone();
+        let ask = tokio::spawn(async move {
+            ask_gate
+                .require_explicit_ask("local__read", "preview")
+                .await
+        });
+        let request = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        lease
+            .publish(|snapshot| {
+                assert!(lease.client.signal.try_lock().is_err());
+                assert!(snapshot.session == first.session());
+                assert_eq!(snapshot.requests.len(), 1);
+                assert_eq!(snapshot.requests[0].id, request.id);
+            })
+            .unwrap();
+        gate.rotate_after_dispatch().await.unwrap();
+        assert!(lease
+            .publish(|_| panic!("rotated preview published"))
+            .is_err());
+        assert!(ask.await.unwrap().is_err());
+        let rotated = worker.approval_lease(&first).unwrap();
+        let second = worker.replace(&first, b).await.unwrap();
+        assert!(rotated
+            .publish(|_| panic!("retired preview published"))
+            .is_err());
+        let fresh = worker.approval_lease(&second).unwrap();
+        fresh
+            .publish(|snapshot| assert!(snapshot.requests.is_empty()))
+            .unwrap();
+        worker.stop().await.unwrap();
+        assert!(fresh
+            .publish(|_| panic!("stopped preview published"))
+            .is_err());
     }
 
     #[tokio::test]
