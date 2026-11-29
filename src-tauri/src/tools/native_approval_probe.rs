@@ -28,6 +28,8 @@ const DOCUMENT: &str =
     r#"<!doctype html><meta charset="utf-8"><script src="/approval-probe.js"></script>"#;
 const SCRIPT: &str = r#"
 const prepare = () => window.__TAURI_INTERNALS__.invoke('prepare_workspace_approvals');
+const decide = (decisionToken, id, allow) =>
+  window.__TAURI_INTERNALS__.invoke('respond_workspace_approval', {decisionToken, id, allow});
 const redeem = (ticket, suffix = '') => fetch('security-agent-file://localhost/approval' + suffix, {
   method:'POST', credentials:'omit', cache:'no-store',
   headers:{'Content-Type':'text/plain'}, body:ticket
@@ -48,15 +50,27 @@ window.startApprovalProbe = async () => {
     const first = await redeem(ticket);
     if (!first.ok || first.headers.get('cache-control') !== 'no-store') throw Error();
     const firstBody = await first.json();
-    if (firstBody.requests.length !== 1 ||
-        firstBody.requests[0].tool !== 'local__read' ||
-        firstBody.requests[0].preview !== 'synthetic approval preview') throw Error();
+    if (firstBody.requests.length !== 3 ||
+        !firstBody.requests.every(r => r.tool === 'local__read')) throw Error();
+    const id = preview => firstBody.requests.find(r => r.preview === preview).id;
+    const approve = id('synthetic approval preview allow');
+    const reject = id('synthetic approval preview deny');
+    const retainedId = id('synthetic approval preview rotate');
+    const token = firstBody.decision_token;
+    if (typeof token !== 'string') throw Error();
+    stage = 'decision';
+    const unknown = '00000000-0000-0000-0000-000000000000';
+    if (await decide(unknown, approve, true) !== false ||
+        await decide(token, unknown, true) !== false ||
+        await decide(token, approve, true) !== true ||
+        await decide(token, approve, true) !== false ||
+        await decide(token, reject, false) !== true) throw Error();
     stage = 'replay';
     if (!await denied(ticket)) throw Error();
     stage = 'rotate';
     const stale = await prepare();
     if (!(await fetch('/approval-probe-rotate', {method:'POST', cache:'no-store'})).ok) throw Error();
-    if (!await denied(stale)) throw Error();
+    if (!await denied(stale) || await decide(token, retainedId, true) !== false) throw Error();
     stage = 'fresh';
     const fresh = await redeem(await prepare());
     if (!fresh.ok || (await fresh.json()).requests.length !== 0) throw Error();
@@ -127,6 +141,7 @@ struct Evidence {
     successes: AtomicUsize,
     denials: AtomicUsize,
     rotated: AtomicBool,
+    decisions: AtomicBool,
     reload_finished: AtomicBool,
     reload_denied: AtomicBool,
     passed: AtomicBool,
@@ -140,7 +155,7 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
         AgentSettings::default(),
     )
     .expect("Create synthetic agent state");
-    let (worker, gate, original_epoch, host) = tauri::async_runtime::block_on(async {
+    let (worker, gate, original_epoch, host, waiters) = tauri::async_runtime::block_on(async {
         let worker = WorkspaceWorker::start(root.to_owned(), FixtureStore::default())
             .await
             .expect("Start isolated workspace");
@@ -149,18 +164,23 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
         let gate = signal.gate();
         let epoch = gate.current_epoch().unwrap();
         let mut events = gate.subscribe();
-        let ask_gate = Arc::clone(&gate);
-        tauri::async_runtime::spawn(async move {
-            let _ = ask_gate
-                .require_explicit_ask("local__read", "synthetic approval preview")
-                .await;
-        });
-        tokio::time::timeout(Duration::from_secs(5), events.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let mut waiters = Vec::new();
+        for preview in [
+            "synthetic approval preview allow",
+            "synthetic approval preview deny",
+            "synthetic approval preview rotate",
+        ] {
+            let ask_gate = Arc::clone(&gate);
+            waiters.push(tauri::async_runtime::spawn(async move {
+                ask_gate.require_explicit_ask("local__read", preview).await
+            }));
+            tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
         let host = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
-        (worker, gate, epoch, host)
+        (worker, gate, epoch, host, waiters)
     });
     let evidence = Arc::new(Evidence::default());
     let fixture_evidence = Arc::clone(&evidence);
@@ -169,6 +189,7 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
     let handler_host = Arc::clone(&host);
     let setup_host = Arc::clone(&host);
     let fixture_gate = Arc::clone(&gate);
+    let fixture_waiters = Arc::new(Mutex::new(Some(waiters)));
     let handler_gate = Arc::clone(&gate);
 
     let app = tauri::Builder::default()
@@ -177,7 +198,8 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
         .manage(native_approval::ApprovalTickets::default())
         .manage(Arc::clone(&host))
         .invoke_handler(tauri::generate_handler![
-            super::commands::prepare_workspace_approvals
+            super::commands::prepare_workspace_approvals,
+            super::commands::respond_workspace_approval
         ])
         .register_asynchronous_uri_scheme_protocol("tauri", move |ctx, request, responder| {
             match (request.method(), request.uri().to_string().as_str()) {
@@ -202,11 +224,32 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                 {
                     let gate = Arc::clone(&fixture_gate);
                     let evidence = Arc::clone(&fixture_evidence);
+                    let waiters = fixture_waiters.lock().unwrap().take();
                     tauri::async_runtime::spawn(async move {
-                        let ok = gate.rotate_after_dispatch().await.is_ok()
-                            && gate
-                                .current_epoch()
-                                .is_ok_and(|epoch| epoch != original_epoch);
+                        let Some(waiters) = waiters else {
+                            responder.respond(reply(StatusCode::FORBIDDEN, "text/plain", Vec::new()));
+                            return;
+                        };
+                        let mut waiters = waiters.into_iter();
+                        // Observe actual waiter results before rotation can
+                        // cancel the retained Ask and mask a failed decision.
+                        let approved = tokio::time::timeout(
+                            Duration::from_secs(3), waiters.next().unwrap()
+                        ).await.is_ok_and(|r| r.is_ok_and(|r| r.is_ok()));
+                        let denied = tokio::time::timeout(
+                            Duration::from_secs(3), waiters.next().unwrap()
+                        ).await.is_ok_and(|r| r.is_ok_and(|r| r.is_err()));
+                        let pending = waiters.next().unwrap();
+                        let still_pending = !pending.is_finished()
+                            && gate.pending_snapshot().is_ok_and(|items| {
+                                items.len() == 1 && items[0].preview == "synthetic approval preview rotate"
+                            });
+                        let rotated = gate.rotate_after_dispatch().await.is_ok()
+                            && gate.current_epoch().is_ok_and(|epoch| epoch != original_epoch);
+                        let canceled = tokio::time::timeout(Duration::from_secs(3), pending)
+                            .await.is_ok_and(|r| r.is_ok_and(|r| r.is_err()));
+                        let ok = approved && denied && still_pending && rotated && canceled;
+                        evidence.decisions.store(ok, Ordering::SeqCst);
                         evidence.rotated.store(ok, Ordering::SeqCst);
                         responder.respond(reply(
                             if ok {
@@ -316,6 +359,7 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                         let ok = nav_evidence.successes.load(Ordering::SeqCst) == 2
                             && nav_evidence.denials.load(Ordering::SeqCst) >= 3
                             && nav_evidence.rotated.load(Ordering::SeqCst)
+                            && nav_evidence.decisions.load(Ordering::SeqCst)
                             && nav_evidence.reload_denied.load(Ordering::SeqCst)
                             && nav_host.active().is_none();
                         nav_evidence.passed.store(ok, Ordering::SeqCst);
@@ -369,6 +413,7 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
     host.close();
     if code == 0 && evidence.passed.load(Ordering::SeqCst) {
         println!("approval probe: native preview, replay, rotated epoch and actual reload denial verified");
+        println!("approval probe: actual IPC allow/deny, duplicate and stale decisions verified against Rust waiters");
         0
     } else {
         1
