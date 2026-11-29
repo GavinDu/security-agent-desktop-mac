@@ -173,3 +173,95 @@ export class WorkspaceApprovalSnapshot {
     }
   }
 }
+
+export type WorkspaceDecisionResult = 'accepted' | 'expired' | 'unavailable' | 'unknown';
+
+/** One review owner for a trusted document. Native IPC cannot be canceled
+ * by JavaScript; a deadline/context change invalidates the UI immediately
+ * but retains the in-flight slot until the underlying promise settles. */
+export class WorkspaceApprovalReview {
+  private snapshot: WorkspaceApprovalSnapshot | null = null;
+  private selected: ApprovalEvent | null = null;
+  private controller: AbortController | null = null;
+  private generation = 0;
+  private running = false;
+  private closed = false;
+
+  constructor(
+    private readonly read: (signal: AbortSignal) => Promise<WorkspaceApprovalSnapshot>,
+    private readonly send: (token: string, id: string, allow: boolean) => Promise<unknown>,
+  ) {}
+
+  get busy(): boolean { return this.running; }
+  get available(): boolean { return !this.closed && !this.running && this.snapshot !== null; }
+  get entries(): ApprovalEvent[] { return this.available ? this.snapshot!.entries : []; }
+  get current(): ApprovalEvent | null {
+    return this.available && this.selected ? { ...this.selected } : null;
+  }
+
+  /** Call on a deadline, document/account/root/peer change, or lost context.
+   * Invalidation cannot reverse an already dispatched native decision. */
+  invalidate(): void {
+    this.generation += 1;
+    this.controller?.abort();
+    this.snapshot?.invalidate();
+    this.snapshot = null;
+    this.selected = null;
+  }
+
+  dispose(): void {
+    this.closed = true;
+    this.invalidate();
+  }
+
+  async refresh(): Promise<boolean> {
+    if (this.closed) return false;
+    // A refresh request always withdraws the previous presentation.
+    // Do not queue another underlying operation while the first is live.
+    this.invalidate();
+    if (this.running) return false;
+    this.running = true;
+    const generation = this.generation;
+    const controller = new AbortController();
+    this.controller = controller;
+    try {
+      const snapshot = await this.read(controller.signal);
+      if (this.closed || generation !== this.generation || controller.signal.aborted) {
+        snapshot.invalidate();
+        return false;
+      }
+      this.snapshot = snapshot;
+      return true;
+    } catch {
+      if (generation === this.generation) this.invalidate();
+      return false;
+    } finally {
+      this.controller = null;
+      this.running = false;
+    }
+  }
+
+  select(id: string): void {
+    this.selected = this.entries.find(item => item.id === id) ?? null;
+  }
+
+  async respond(allow: boolean): Promise<WorkspaceDecisionResult> {
+    const request = this.current;
+    const snapshot = this.snapshot;
+    if (!request || !snapshot) return 'unavailable';
+    this.running = true;
+    this.selected = null;
+    const generation = this.generation;
+    try {
+      const accepted = await snapshot.respond(request.id, allow, this.send);
+      if (generation !== this.generation || this.closed) return 'unknown';
+      return accepted ? 'accepted' : 'expired';
+    } catch {
+      return 'unknown';
+    } finally {
+      // Every decision (even denial/error) requires fresh explicit review.
+      this.invalidate();
+      this.running = false;
+    }
+  }
+}
