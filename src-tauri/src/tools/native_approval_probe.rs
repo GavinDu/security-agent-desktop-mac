@@ -24,7 +24,8 @@ use tauri::{
 };
 use uuid::Uuid;
 
-const DOCUMENT: &str = r#"<!doctype html><meta charset="utf-8"><script src="/approval-probe.js"></script>"#;
+const DOCUMENT: &str =
+    r#"<!doctype html><meta charset="utf-8"><script src="/approval-probe.js"></script>"#;
 const SCRIPT: &str = r#"
 const prepare = () => window.__TAURI_INTERNALS__.invoke('prepare_workspace_approvals');
 const redeem = (ticket, suffix = '') => fetch('security-agent-file://localhost/approval' + suffix, {
@@ -175,14 +176,24 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
         .manage(WorkspaceHost::new(worker))
         .manage(native_approval::ApprovalTickets::default())
         .manage(Arc::clone(&host))
-        .invoke_handler(tauri::generate_handler![super::commands::prepare_workspace_approvals])
+        .invoke_handler(tauri::generate_handler![
+            super::commands::prepare_workspace_approvals
+        ])
         .register_asynchronous_uri_scheme_protocol("tauri", move |ctx, request, responder| {
             match (request.method(), request.uri().to_string().as_str()) {
                 (&Method::GET, "tauri://localhost/" | "tauri://localhost/index.html") => {
-                    responder.respond(reply(StatusCode::OK, "text/html; charset=utf-8", DOCUMENT.as_bytes().to_vec()));
+                    responder.respond(reply(
+                        StatusCode::OK,
+                        "text/html; charset=utf-8",
+                        DOCUMENT.as_bytes().to_vec(),
+                    ));
                 }
                 (&Method::GET, "tauri://localhost/approval-probe.js") => {
-                    responder.respond(reply(StatusCode::OK, "application/javascript", SCRIPT.as_bytes().to_vec()));
+                    responder.respond(reply(
+                        StatusCode::OK,
+                        "application/javascript",
+                        SCRIPT.as_bytes().to_vec(),
+                    ));
                 }
                 (&Method::POST, "tauri://localhost/approval-probe-rotate")
                     if trusted(&ctx)
@@ -193,10 +204,16 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                     let evidence = Arc::clone(&fixture_evidence);
                     tauri::async_runtime::spawn(async move {
                         let ok = gate.rotate_after_dispatch().await.is_ok()
-                            && gate.current_epoch().is_ok_and(|epoch| epoch != original_epoch);
+                            && gate
+                                .current_epoch()
+                                .is_ok_and(|epoch| epoch != original_epoch);
                         evidence.rotated.store(ok, Ordering::SeqCst);
                         responder.respond(reply(
-                            if ok { StatusCode::OK } else { StatusCode::FORBIDDEN },
+                            if ok {
+                                StatusCode::OK
+                            } else {
+                                StatusCode::FORBIDDEN
+                            },
                             "text/plain",
                             Vec::new(),
                         ));
@@ -215,7 +232,11 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                     }
                     drop(retained);
                     responder.respond(reply(
-                        if ok { StatusCode::OK } else { StatusCode::FORBIDDEN },
+                        if ok {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::FORBIDDEN
+                        },
                         "text/plain",
                         Vec::new(),
                     ));
@@ -223,35 +244,57 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                 _ => responder.respond(reply(StatusCode::NOT_FOUND, "text/plain", Vec::new())),
             }
         })
-        .register_asynchronous_uri_scheme_protocol("security-agent-file", move |ctx, request, responder| {
-            // Observe outside the production callback's document/gate locks.
-            let trusted_document = trusted(&ctx);
-            let reload = handler_evidence.reload_finished.load(Ordering::SeqCst);
-            let closed = handler_host.active().is_none();
-            let retained = handler_evidence.retained.lock().unwrap().is_some_and(|(id, started)| {
-                started.elapsed() < Duration::from_secs(5)
-                    && request.body().as_slice() == id.to_string().as_bytes()
-            });
-            let gate_live = handler_gate.current_epoch().is_ok_and(|epoch| epoch != original_epoch);
-            native_approval::redeem(ctx, request, |response| {
-                let status = response.status();
-                if trusted_document && status == StatusCode::OK {
-                    handler_evidence.successes.fetch_add(1, Ordering::SeqCst);
-                }
-                if trusted_document && status == StatusCode::FORBIDDEN {
-                    handler_evidence.denials.fetch_add(1, Ordering::SeqCst);
-                    if reload && closed && retained && gate_live
-                        && response.body().as_slice() == br#"{"error":"Approval context changed"}"#
-                    {
-                        handler_evidence.reload_denied.store(true, Ordering::SeqCst);
+        .register_asynchronous_uri_scheme_protocol(
+            "security-agent-file",
+            move |ctx, request, responder| {
+                // Observe outside the production callback's document/gate locks.
+                let trusted_document = trusted(&ctx);
+                let reload = handler_evidence.reload_finished.load(Ordering::SeqCst);
+                let closed = handler_host.active().is_none();
+                let retained =
+                    handler_evidence
+                        .retained
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|(id, started)| {
+                            started.elapsed() < Duration::from_secs(5)
+                                && request.body().as_slice() == id.to_string().as_bytes()
+                                && ctx
+                                    .app_handle()
+                                    .try_state::<native_approval::ApprovalTickets>()
+                                    .is_some_and(|tickets| tickets.fixture_ticket_live(id))
+                        });
+                let gate_live = handler_gate
+                    .current_epoch()
+                    .is_ok_and(|epoch| epoch != original_epoch);
+                native_approval::redeem(ctx, request, |response| {
+                    let status = response.status();
+                    if trusted_document && status == StatusCode::OK {
+                        handler_evidence.successes.fetch_add(1, Ordering::SeqCst);
                     }
-                }
-                // Actual synchronous native responder, never an IPC return.
-                responder.respond(response);
-            });
-        })
+                    if trusted_document && status == StatusCode::FORBIDDEN {
+                        handler_evidence.denials.fetch_add(1, Ordering::SeqCst);
+                        if reload
+                            && closed
+                            && retained
+                            && gate_live
+                            && response.body().as_slice()
+                                == br#"{"error":"Approval context changed"}"#
+                        {
+                            handler_evidence.reload_denied.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    // Actual synchronous native responder, never an IPC return.
+                    responder.respond(response);
+                });
+            },
+        )
         .setup(move |app| {
-            let mut config = app.config().app.windows.iter()
+            let mut config = app
+                .config()
+                .app
+                .windows
+                .iter()
                 .find(|window| window.label == "main")
                 .ok_or_else(|| std::io::Error::other("Missing fixture window"))?
                 .clone();
@@ -266,7 +309,9 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
             let window = WebviewWindowBuilder::from_config(app, &config)?
                 .visible(true)
                 .on_navigation(move |url| match url.as_str() {
-                    "tauri://localhost/" | "tauri://localhost/index.html" => nav_host.on_navigation(url),
+                    "tauri://localhost/" | "tauri://localhost/index.html" => {
+                        nav_host.on_navigation(url)
+                    }
                     "tauri://localhost/approval-pass" => {
                         let ok = nav_evidence.successes.load(Ordering::SeqCst) == 2
                             && nav_evidence.denials.load(Ordering::SeqCst) >= 3
@@ -290,12 +335,17 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                     load_host.on_page_load(window.label(), payload.url(), payload.event());
                     if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
                         if load_host.active().is_some() {
-                            window.eval("window.startApprovalProbe()").expect("Start approval probe");
+                            window
+                                .eval("window.startApprovalProbe()")
+                                .expect("Start approval probe");
                         } else {
                             let retained = *load_evidence.retained.lock().unwrap();
                             if let Some((ticket, _)) = retained {
                                 load_evidence.reload_finished.store(true, Ordering::SeqCst);
-                                let script = format!("window.finishApprovalProbe({})", serde_json::to_string(&ticket).unwrap());
+                                let script = format!(
+                                    "window.finishApprovalProbe({})",
+                                    serde_json::to_string(&ticket).unwrap()
+                                );
                                 window.eval(&script).expect("Start reload approval probe");
                             } else {
                                 window.app_handle().exit(1);
