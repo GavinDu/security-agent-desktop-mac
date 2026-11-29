@@ -103,6 +103,7 @@ export class WorkspaceApprovalSnapshot {
   private constructor(
     private readonly token: string | null,
     items: ApprovalEvent[],
+    private readonly signal?: AbortSignal,
   ) {
     this.remaining = new Map(items.map(item => [item.id, item]));
   }
@@ -133,18 +134,14 @@ export class WorkspaceApprovalSnapshot {
       if (!items || (items.length === 0 ? token !== null : !validUuid(token))) {
         throw new Error(UNAVAILABLE);
       }
-      const snapshot = new WorkspaceApprovalSnapshot(validUuid(token) ? token : null, items);
-      if (signal) {
-        signal.addEventListener('abort', () => snapshot.invalidate(), { once: true });
-        if (signal.aborted) snapshot.invalidate();
-      }
-      return snapshot;
+      return new WorkspaceApprovalSnapshot(validUuid(token) ? token : null, items, signal);
     } catch {
       throw new Error(UNAVAILABLE);
     }
   }
 
   get entries(): ApprovalEvent[] {
+    if (this.signal?.aborted) this.invalidate();
     return this.active ? Array.from(this.remaining.values(), item => ({ ...item })) : [];
   }
 
@@ -158,11 +155,12 @@ export class WorkspaceApprovalSnapshot {
     allow: boolean,
     send: (token: string, id: string, allow: boolean) => Promise<unknown>,
   ): Promise<boolean> {
+    if (this.signal?.aborted) this.invalidate();
     if (!this.active || this.responding || !this.token || !this.remaining.delete(id)) return false;
     this.responding = true;
     try {
       const acknowledged = await send(this.token, id, allow);
-      if (acknowledged !== true || !this.active) {
+      if (acknowledged !== true || !this.active || this.signal?.aborted) {
         this.invalidate();
         return false;
       }
