@@ -194,6 +194,33 @@ impl WorkspaceApprovalSubscription {
     }
 }
 
+/// A completed run is not transferable to another account or epoch.
+/// This is an in-process handoff fence, not final transport delivery.
+/// Keep the answer private and consume the receipt exactly once.
+pub(crate) struct WorkspaceRunReceipt {
+    client: WorkspaceClient,
+    signal: SessionSignal,
+    epoch: ApprovalEpoch,
+    answer: LoopAnswer,
+}
+
+impl WorkspaceRunReceipt {
+    fn ensure_current(&self) -> Result<(), LoopFailure> {
+        self.client
+            .confirm_activation(self.signal.clone())
+            .and_then(|signal| signal.gate.ensure_epoch(self.epoch))
+            .map_err(|_| LoopFailure {
+                reason: LoopError::InvalidAuthority,
+                confirmed_executions: self.answer.confirmed_executions,
+            })
+    }
+
+    pub(crate) fn into_answer(self) -> Result<LoopAnswer, LoopFailure> {
+        self.ensure_current()?;
+        Ok(self.answer)
+    }
+}
+
 pub(crate) struct WorkspaceWorker {
     tx: mpsc::Sender<Command>,
     client: WorkspaceClient,
@@ -503,7 +530,7 @@ impl WorkspaceClient {
         provider: Arc<LocalModelProvider>,
         prompt: String,
         names: BTreeSet<String>,
-    ) -> Result<LoopAnswer, LoopFailure> {
+    ) -> Result<WorkspaceRunReceipt, LoopFailure> {
         let invalid = || LoopFailure {
             reason: LoopError::InvalidAuthority,
             confirmed_executions: 0,
@@ -512,10 +539,25 @@ impl WorkspaceClient {
         {
             return Err(invalid());
         }
+        let signal = self
+            .current_signal()
+            .map_err(|_| invalid())?
+            .filter(|signal| signal.session == session)
+            .ok_or_else(invalid)?;
+        let signal = self.confirm_activation(signal).map_err(|_| invalid())?;
+        let epoch = signal.gate.current_epoch().map_err(|_| invalid())?;
         let (tx, rx) = oneshot::channel();
         self.submit(Command::Run(session, provider, prompt, names, tx))
             .map_err(|_| invalid())?;
-        rx.await.map_err(|_| invalid())?
+        let answer = rx.await.map_err(|_| invalid())??;
+        let receipt = WorkspaceRunReceipt {
+            client: self.clone(),
+            signal,
+            epoch,
+            answer,
+        };
+        receipt.ensure_current()?;
+        Ok(receipt)
     }
     // Close before attempting bounded queue admission. A full queue or
     // canceled receiver cannot reopen the old session; caller retries.
@@ -1531,6 +1573,86 @@ IFS= read -r line
         worker.stop().await.unwrap();
         server.abort();
         mcp.abort();
+    }
+
+    #[tokio::test]
+    async fn workspace_run_receipt_fences_replacement_rotation_and_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let a = worker.enroll().await.unwrap();
+        let b = worker.enroll().await.unwrap();
+        let first = worker.activate(a).await.unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            panic!("IPv4");
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/v1/chat/completions", post(move |Json(_): Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture answer"}}]}))
+                }
+            }))).await.unwrap();
+        });
+        let provider = Arc::new(LocalModelProvider::for_test(address));
+        let request = |session| {
+            worker.run(
+                session,
+                provider.clone(),
+                "question".into(),
+                BTreeSet::new(),
+            )
+        };
+        let live = request(first.session())
+            .await
+            .unwrap()
+            .into_answer()
+            .unwrap();
+        assert_eq!(live.text, "fixture answer");
+        assert_eq!(live.confirmed_executions, 0);
+        let held = request(first.session()).await.unwrap();
+        // Exercise accounting independently of the zero-tool HTTP fixture.
+        let synthetic = WorkspaceRunReceipt {
+            client: worker.client.clone(),
+            signal: first.clone(),
+            epoch: first.gate().current_epoch().unwrap(),
+            answer: LoopAnswer {
+                text: "must not be released".into(),
+                confirmed_executions: 2,
+            },
+        };
+        let second = worker.replace(&first, b).await.unwrap();
+        assert_eq!(
+            held.into_answer().unwrap_err().reason,
+            LoopError::InvalidAuthority
+        );
+        let denied = synthetic.into_answer().unwrap_err();
+        assert_eq!(denied.reason, LoopError::InvalidAuthority);
+        assert_eq!(denied.confirmed_executions, 2);
+        assert!(request(first.session()).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let held = request(second.session()).await.unwrap();
+        second.gate().rotate_after_dispatch().await.unwrap();
+        assert_eq!(
+            held.into_answer().unwrap_err().reason,
+            LoopError::InvalidAuthority
+        );
+        let third = worker.replace(&second, a).await.unwrap();
+        let held = request(third.session()).await.unwrap();
+        worker.stop().await.unwrap();
+        assert_eq!(
+            held.into_answer().unwrap_err().reason,
+            LoopError::InvalidAuthority
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        server.abort();
     }
 
     #[tokio::test]
