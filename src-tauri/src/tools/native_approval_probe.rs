@@ -226,7 +226,11 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
         )))
     };
     let session = Arc::new(Mutex::new(initial));
-    let host = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+    // NativeFileHost owns a Tokio expiry worker. Construct it inside the
+    // runtime, not on the synchronous fixture event-loop thread.
+    let host = tauri::async_runtime::block_on(async {
+        Arc::new(NativeFileHost::new(Arc::clone(&state.registry)))
+    });
     let evidence = Arc::new(Evidence::default());
     let fixture_evidence = Arc::clone(&evidence);
     let handler_evidence = Arc::clone(&evidence);
