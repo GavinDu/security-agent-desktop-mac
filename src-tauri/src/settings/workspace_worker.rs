@@ -195,10 +195,7 @@ impl WorkspaceApprovalSubscription {
     }
 }
 
-/// A completed run is not transferable to another account or epoch.
-/// This is an in-process handoff fence, not final transport delivery.
-/// Keep the answer private and consume the receipt exactly once.
-// This receipt is internal readback only, not a transport publication lease.
+/// Internal readback only, not a transport publication lease.
 pub(crate) struct WorkspaceCatalogReceipt {
     client: WorkspaceClient,
     signal: SessionSignal,
@@ -236,6 +233,9 @@ impl WorkspaceCatalogReceipt {
     }
 }
 
+/// A completed run is not transferable to another account or epoch.
+/// This is an in-process handoff fence, not final transport delivery.
+/// Keep the answer private and consume the receipt exactly once.
 pub(crate) struct WorkspaceRunReceipt {
     client: WorkspaceClient,
     signal: SessionSignal,
@@ -1093,27 +1093,47 @@ IFS= read -r line
             )
             .await
             .unwrap();
-        assert!(worker.catalog_receipt(session).await.unwrap().into_functions().unwrap().is_empty());
+        assert!(worker
+            .catalog_receipt(session)
+            .await
+            .unwrap()
+            .into_functions()
+            .unwrap()
+            .is_empty());
         worker
             .set_policy(session, "local__read".into(), McpPolicy::Ask)
             .await
             .unwrap();
         let old = worker.catalog_receipt(session).await.unwrap();
-        let fresh = worker.catalog_receipt(session).await.unwrap().into_functions().unwrap();
+        let fresh = worker
+            .catalog_receipt(session)
+            .await
+            .unwrap()
+            .into_functions()
+            .unwrap();
         assert_eq!(fresh[0]["function"]["name"], "local__read");
         worker
             .set_policy(session, "local__read".into(), McpPolicy::Disable)
             .await
             .unwrap();
         assert!(old.into_functions().is_err());
-        let epoch = worker.catalog_receipt(session).await.unwrap();
-        first.gate().rotate_after_dispatch().await.unwrap();
-        assert!(epoch.into_functions().is_err());
+        let failed_change = worker.catalog_receipt(session).await.unwrap();
+        assert!(worker
+            .set_policy(session, "missing__read".into(), McpPolicy::Ask)
+            .await
+            .is_err());
+        assert!(failed_change.into_functions().is_err());
         let old = worker.catalog_receipt(session).await.unwrap();
         let second = worker.replace(&first, b).await.unwrap();
         assert!(old.into_functions().is_err());
         assert!(worker.catalog_receipt(session).await.is_err());
-        let last = worker.catalog_receipt(second.session()).await.unwrap();
+        let epoch = worker.catalog_receipt(second.session()).await.unwrap();
+        second.gate().rotate_after_dispatch().await.unwrap();
+        assert!(epoch.into_functions().is_err());
+        // The transport registry is itself bound to its initial epoch.
+        assert!(worker.catalog_receipt(second.session()).await.is_err());
+        let third = worker.replace(&second, a).await.unwrap();
+        let last = worker.catalog_receipt(third.session()).await.unwrap();
         worker.stop().await.unwrap();
         assert!(last.into_functions().is_err());
     }
