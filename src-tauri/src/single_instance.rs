@@ -263,7 +263,10 @@ mod tests {
             return;
         };
         let expected = std::env::var("SECURITY_AGENT_TEST_SINGLETON_EXPECT").unwrap();
-        match (expected.as_str(), InstanceGuard::acquire_at(Path::new(&path))) {
+        match (
+            expected.as_str(),
+            InstanceGuard::acquire_at(Path::new(&path)),
+        ) {
             ("held", Err(error)) if error == ALREADY_RUNNING => {}
             ("free", Ok(_)) => {}
             (_, Err(error)) => panic!("Unexpected singleton child result: {error}"),
