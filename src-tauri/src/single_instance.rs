@@ -199,8 +199,105 @@ mod tests {
         let denied = InstanceGuard::acquire_at(&path);
         assert!(matches!(denied, Err(message) if message.contains("already running")));
         drop(first);
-        assert!(InstanceGuard::acquire_at(&path).is_ok());
+        if let Err(error) = InstanceGuard::acquire_at(&path) {
+            panic!("Singleton reacquisition failed: {error}");
+        }
         // The lockfile stays in place after unlock; never unlink a locked inode.
+        assert!(path.exists());
+    }
+
+    // A duplicate descriptor models the inherited open-file description
+    // between fork and exec. This isolates the mechanism without forking
+    // a multithreaded Rust test harness or changing the production guard.
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_open_description_retains_lock_until_last_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-instance.lock");
+        let first = InstanceGuard::acquire_at(&path).unwrap();
+        let inherited = first._lock.try_clone().unwrap();
+        drop(first);
+        assert!(matches!(
+            InstanceGuard::acquire_at(&path),
+            Err(error) if error == ALREADY_RUNNING
+        ));
+        drop(inherited);
+        if let Err(error) = InstanceGuard::acquire_at(&path) {
+            panic!("Singleton reacquisition after last close failed: {error}");
+        }
+        assert!(path.exists());
+    }
+
+    // Explicit unlock is a candidate mitigation, not the production
+    // behavior: show that it releases the shared lock even while the
+    // modeled inherited descriptor is still open.
+    #[cfg(unix)]
+    #[test]
+    fn explicit_unlock_releases_shared_description_without_unlinking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-instance.lock");
+        let first = InstanceGuard::acquire_at(&path).unwrap();
+        let inherited = first._lock.try_clone().unwrap();
+        assert!(matches!(
+            InstanceGuard::acquire_at(&path),
+            Err(error) if error == ALREADY_RUNNING
+        ));
+        first._lock.unlock().unwrap();
+        drop(first);
+        let second = InstanceGuard::acquire_at(&path).unwrap();
+        drop(inherited);
+        assert!(matches!(
+            InstanceGuard::acquire_at(&path),
+            Err(error) if error == ALREADY_RUNNING
+        ));
+        drop(second);
+        assert!(path.exists());
+    }
+
+    // The child is this test executable after exec, not an unsafe post-fork
+    // Rust closure. The path is a private synthetic test path only.
+    #[cfg(unix)]
+    #[test]
+    fn singleton_child_probe() {
+        let Some(path) = std::env::var_os("SECURITY_AGENT_TEST_SINGLETON_PATH") else {
+            return;
+        };
+        let expected = std::env::var("SECURITY_AGENT_TEST_SINGLETON_EXPECT").unwrap();
+        match (expected.as_str(), InstanceGuard::acquire_at(Path::new(&path))) {
+            ("held", Err(error)) if error == ALREADY_RUNNING => {}
+            ("free", Ok(_)) => {}
+            (_, Err(error)) => panic!("Unexpected singleton child result: {error}"),
+            _ => panic!("Unexpected singleton child acquisition"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn separate_process_observes_lock_before_and_after_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-instance.lock");
+        let executable = std::env::current_exe().unwrap();
+        let child = |expected: &str| {
+            let result = std::process::Command::new(&executable)
+                .args([
+                    "--exact",
+                    "single_instance::tests::singleton_child_probe",
+                    "--nocapture",
+                ])
+                .env("SECURITY_AGENT_TEST_SINGLETON_PATH", &path)
+                .env("SECURITY_AGENT_TEST_SINGLETON_EXPECT", expected)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "Singleton child assertion failed");
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "Singleton child test did not execute"
+            );
+        };
+        let first = InstanceGuard::acquire_at(&path).unwrap();
+        child("held");
+        drop(first);
+        child("free");
         assert!(path.exists());
     }
 
