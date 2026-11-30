@@ -289,6 +289,35 @@ impl WorkspaceRunReceipt {
         self.ensure_current()?;
         Ok(self.answer)
     }
+
+    /// Trusted synchronous handoff only. Keep the control and epoch locks
+    /// through the callback; never await, re-enter or defer the actual send.
+    /// Already admitted effects are not rolled back on a later retirement.
+    pub(crate) fn publish<T>(
+        self,
+        publish: impl FnOnce(&LoopAnswer) -> T,
+    ) -> Result<T, LoopFailure> {
+        let invalid = || LoopFailure {
+            reason: LoopError::InvalidAuthority,
+            confirmed_executions: self.answer.confirmed_executions,
+        };
+        let control = self.client.signal.lock().map_err(|_| invalid())?;
+        let active = control
+            .active
+            .as_ref()
+            .filter(|active| {
+                !control.stopping
+                    && active.session == self.signal.session
+                    && Arc::ptr_eq(&active.gate, &self.signal.gate)
+            })
+            .ok_or_else(invalid)?;
+        let result = active
+            .gate
+            .publish_for_epoch(self.epoch, || publish(&self.answer))
+            .map_err(|_| invalid());
+        drop(control);
+        result
+    }
 }
 
 pub(crate) struct WorkspaceWorker {
@@ -1861,7 +1890,16 @@ IFS= read -r line
             .unwrap();
         assert_eq!(live.text, "fixture answer");
         assert_eq!(live.confirmed_executions, 0);
+        let live = request(first.session()).await.unwrap();
+        let client = live.client.clone();
+        live.publish(|answer| {
+            assert!(client.signal.try_lock().is_err());
+            assert_eq!(answer.text, "fixture answer");
+            assert_eq!(answer.confirmed_executions, 0);
+        })
+        .unwrap();
         let held = request(first.session()).await.unwrap();
+        let held_publish = request(first.session()).await.unwrap();
         // Exercise accounting independently of the zero-tool HTTP fixture.
         let synthetic = WorkspaceRunReceipt {
             client: worker.client.clone(),
@@ -1877,25 +1915,70 @@ IFS= read -r line
             held.into_answer().unwrap_err().reason,
             LoopError::InvalidAuthority
         );
-        let denied = synthetic.into_answer().unwrap_err();
+        let denied = synthetic
+            .publish(|_| panic!("stale answer disclosure"))
+            .unwrap_err();
         assert_eq!(denied.reason, LoopError::InvalidAuthority);
         assert_eq!(denied.confirmed_executions, 2);
+        assert_eq!(
+            held_publish
+                .publish(|_| panic!("replaced answer disclosure"))
+                .unwrap_err()
+                .reason,
+            LoopError::InvalidAuthority
+        );
         assert!(request(first.session()).await.is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
         let held = request(second.session()).await.unwrap();
+        let held_publish = request(second.session()).await.unwrap();
         second.gate().rotate_after_dispatch().await.unwrap();
         assert_eq!(
             held.into_answer().unwrap_err().reason,
             LoopError::InvalidAuthority
         );
+        assert_eq!(
+            held_publish
+                .publish(|_| panic!("rotated answer disclosure"))
+                .unwrap_err()
+                .reason,
+            LoopError::InvalidAuthority
+        );
         let third = worker.replace(&second, a).await.unwrap();
         let held = request(third.session()).await.unwrap();
+        let held_publish = request(third.session()).await.unwrap();
+        // Isolate a poisoned control from the actual worker's lifecycle.
+        let mut poisoned = request(third.session()).await.unwrap();
+        poisoned.client.signal = Arc::new(Mutex::new(Control {
+            active: Some(third.clone()),
+            ..Control::default()
+        }));
+        let control = poisoned.client.signal.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = control.lock().unwrap();
+            panic!("fixture poison");
+        })
+        .join()
+        .is_err());
+        assert_eq!(
+            poisoned
+                .publish(|_| panic!("poisoned answer disclosure"))
+                .unwrap_err()
+                .reason,
+            LoopError::InvalidAuthority
+        );
         worker.stop().await.unwrap();
         assert_eq!(
             held.into_answer().unwrap_err().reason,
             LoopError::InvalidAuthority
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            held_publish
+                .publish(|_| panic!("terminal answer disclosure"))
+                .unwrap_err()
+                .reason,
+            LoopError::InvalidAuthority
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
         server.abort();
     }
 
