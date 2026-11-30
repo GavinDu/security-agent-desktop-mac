@@ -78,6 +78,7 @@ struct Control {
     stopping: bool,
     stopped_cleanly: bool,
     active: Option<SessionSignal>,
+    catalog_revision: Uuid,
 }
 
 /// Cloneable trusted command lease. Weak sender cannot keep an abandoned
@@ -197,6 +198,44 @@ impl WorkspaceApprovalSubscription {
 /// A completed run is not transferable to another account or epoch.
 /// This is an in-process handoff fence, not final transport delivery.
 /// Keep the answer private and consume the receipt exactly once.
+// This receipt is internal readback only, not a transport publication lease.
+pub(crate) struct WorkspaceCatalogReceipt {
+    client: WorkspaceClient,
+    signal: SessionSignal,
+    epoch: ApprovalEpoch,
+    revision: Uuid,
+    functions: Vec<serde_json::Value>,
+}
+
+impl WorkspaceCatalogReceipt {
+    fn ensure_current(&self) -> Result<(), String> {
+        let control = self
+            .client
+            .signal
+            .lock()
+            .map_err(|_| "Workspace catalog unavailable")?;
+        let active = control
+            .active
+            .as_ref()
+            .filter(|active| {
+                !control.stopping
+                    && active.session == self.signal.session
+                    && Arc::ptr_eq(&active.gate, &self.signal.gate)
+                    && control.catalog_revision == self.revision
+            })
+            .ok_or("Workspace catalog unavailable")?;
+        active
+            .gate
+            .ensure_epoch(self.epoch)
+            .map_err(|_| "Workspace catalog unavailable".into())
+    }
+
+    pub(crate) fn into_functions(self) -> Result<Vec<serde_json::Value>, String> {
+        self.ensure_current()?;
+        Ok(self.functions)
+    }
+}
+
 pub(crate) struct WorkspaceRunReceipt {
     client: WorkspaceClient,
     signal: SessionSignal,
@@ -433,23 +472,40 @@ impl WorkspaceClient {
         &self,
         session: ActiveSession,
     ) -> Result<Vec<serde_json::Value>, String> {
+        self.catalog_receipt(session).await?.into_functions()
+    }
+
+    pub(crate) async fn catalog_receipt(
+        &self,
+        session: ActiveSession,
+    ) -> Result<WorkspaceCatalogReceipt, String> {
+        let (signal, epoch, revision) = {
+            let control = self
+                .signal
+                .lock()
+                .map_err(|_| "Workspace catalog unavailable")?;
+            let active = control
+                .active
+                .as_ref()
+                .filter(|active| !control.stopping && active.session == session)
+                .ok_or("Workspace catalog unavailable")?;
+            (
+                active.clone(),
+                active.gate.current_epoch()?,
+                control.catalog_revision,
+            )
+        };
         let (tx, rx) = oneshot::channel();
         self.submit(Command::Catalog(session, tx))?;
-        let catalog = receive(rx).await?;
-        let control = self
-            .signal
-            .lock()
-            .map_err(|_| "Workspace signal unavailable")?;
-        if control.stopping {
-            return Err("Workspace worker stopping".into());
-        }
-        let active = control
-            .active
-            .as_ref()
-            .filter(|active| active.session == session)
-            .ok_or("Workspace session unavailable")?;
-        active.gate.ensure_running()?;
-        Ok(catalog)
+        let receipt = WorkspaceCatalogReceipt {
+            client: self.clone(),
+            signal,
+            epoch,
+            revision,
+            functions: receive(rx).await?,
+        };
+        receipt.ensure_current()?;
+        Ok(receipt)
     }
 
     pub(crate) async fn add_stdio(
@@ -674,6 +730,7 @@ async fn publish_activation<S: Store>(
             let _ = next.request_retirement();
             return Err("Workspace worker stopping".into());
         }
+        control.catalog_revision = Uuid::new_v4();
         control.active = Some(next.clone());
         Ok(next)
     });
@@ -686,6 +743,20 @@ async fn publish_activation<S: Store>(
             }
         }
     }
+}
+
+// Called by the sole worker before a catalog-changing operation. Retire
+// old snapshots even if the operation fails after a partial mutation.
+fn invalidate_catalog(signal: &Mutex<Control>, session: ActiveSession) -> Result<(), String> {
+    let mut control = signal.lock().map_err(|_| "Workspace catalog unavailable")?;
+    let active = control
+        .active
+        .as_ref()
+        .filter(|active| !control.stopping && active.session == session)
+        .ok_or("Workspace catalog unavailable")?;
+    active.gate.ensure_running()?;
+    control.catalog_revision = Uuid::new_v4();
+    Ok(())
 }
 
 async fn serve<S: Store>(
@@ -752,31 +823,58 @@ async fn serve<S: Store>(
             }
             Command::AddStdio(session, id, exe, args, cwd, reply) => {
                 if !reply.is_closed() {
-                    let _ = reply.send(host.add_stdio(&session, id, &exe, &args, &cwd).await);
+                    let result = match invalidate_catalog(&signal, session) {
+                        Ok(()) => host.add_stdio(&session, id, &exe, &args, &cwd).await,
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.send(result);
                 }
             }
             Command::AddHttp(session, id, address, reply) => {
                 if !reply.is_closed() {
-                    let _ = reply.send(host.add_http(&session, id, address).await);
+                    let result = match invalidate_catalog(&signal, session) {
+                        Ok(()) => host.add_http(&session, id, address).await,
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.send(result);
                 }
             }
             Command::Refresh(session, id, reply) => {
                 if !reply.is_closed() {
-                    let _ = reply.send(host.refresh_connector(&session, &id).await);
+                    let result = match invalidate_catalog(&signal, session) {
+                        Ok(()) => host.refresh_connector(&session, &id).await,
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.send(result);
                 }
             }
             Command::Remove(session, id, reply) => {
                 if !reply.is_closed() {
-                    let _ = reply.send(host.remove_connector(&session, &id).await);
+                    let result = match invalidate_catalog(&signal, session) {
+                        Ok(()) => host.remove_connector(&session, &id).await,
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.send(result);
                 }
             }
             Command::Policy(session, function, policy, reply) => {
                 if !reply.is_closed() {
-                    let _ = reply.send(host.set_connector_policy(&session, &function, policy));
+                    let result = match invalidate_catalog(&signal, session) {
+                        Ok(()) => host.set_connector_policy(&session, &function, policy),
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.send(result);
                 }
             }
             Command::Run(session, provider, prompt, names, mut reply) => {
                 if !reply.is_closed() {
+                    if invalidate_catalog(&signal, session).is_err() {
+                        let _ = reply.send(Err(LoopFailure {
+                            reason: LoopError::InvalidAuthority,
+                            confirmed_executions: 0,
+                        }));
+                        continue;
+                    }
                     // The owner must not continue an abandoned request. Drop
                     // the borrowed run future before accepting another command.
                     let result = tokio::select! {
@@ -973,6 +1071,51 @@ IFS= read -r line
         worker.retire(&second).await.unwrap();
         worker.stop().await.unwrap();
         assert!(worker.accounts().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn catalog_receipt_rejects_policy_epoch_replacement_and_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let a = worker.enroll().await.unwrap();
+        let b = worker.enroll().await.unwrap();
+        let first = worker.activate(a).await.unwrap();
+        let session = first.session();
+        worker
+            .add_stdio(
+                session,
+                "local".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), CHILD.into()],
+                "/".into(),
+            )
+            .await
+            .unwrap();
+        assert!(worker.catalog_receipt(session).await.unwrap().into_functions().unwrap().is_empty());
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Ask)
+            .await
+            .unwrap();
+        let old = worker.catalog_receipt(session).await.unwrap();
+        let fresh = worker.catalog_receipt(session).await.unwrap().into_functions().unwrap();
+        assert_eq!(fresh[0]["function"]["name"], "local__read");
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Disable)
+            .await
+            .unwrap();
+        assert!(old.into_functions().is_err());
+        let epoch = worker.catalog_receipt(session).await.unwrap();
+        first.gate().rotate_after_dispatch().await.unwrap();
+        assert!(epoch.into_functions().is_err());
+        let old = worker.catalog_receipt(session).await.unwrap();
+        let second = worker.replace(&first, b).await.unwrap();
+        assert!(old.into_functions().is_err());
+        assert!(worker.catalog_receipt(session).await.is_err());
+        let last = worker.catalog_receipt(second.session()).await.unwrap();
+        worker.stop().await.unwrap();
+        assert!(last.into_functions().is_err());
     }
 
     #[tokio::test]
