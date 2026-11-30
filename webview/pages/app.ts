@@ -1,4 +1,6 @@
 import { mountApprovalInbox } from './approval-inbox';
+import { mountWorkspaceApprovalPanel } from './workspace-approval-panel';
+import { createWorkspaceApprovalReview } from '../bridges/workspace-approval';
 import { mountLocalChat } from './local-chat';
 import { connectorBridge } from '../bridges/connectors';
 import { PolicyWriteCoordinator, type ShellPolicy } from '../bridges/policy-write';
@@ -10,6 +12,7 @@ const el = (id: string): HTMLElement => {
   if (!element) throw new Error('Missing element: ' + id);
   return element;
 };
+const workspacePanel = mountWorkspaceApprovalPanel(createWorkspaceApprovalReview());
 const rootInput = el('rootPath') as HTMLInputElement;
 const grantRootButton = el('grantRoot') as HTMLButtonElement;
 const clearRootsButton = el('clearRoots') as HTMLButtonElement;
@@ -96,6 +99,7 @@ async function updateRoots(roots: string[]): Promise<void> {
   const revision = roots.length === 0 ? null : rootSnapshots.snapshotRevision();
   if (roots.length > 0 && revision === null) return;
   if (rootWrites.inFlight || !rootSnapshots.startMutation(roots.length === 0)) return;
+  workspacePanel.invalidate();
   grantRootButton.disabled = true;
   clearRootsButton.disabled = true;
   el('settingsNotice').textContent = 'Updating directory permissions...';
@@ -115,6 +119,7 @@ async function updateRoots(roots: string[]): Promise<void> {
       'Directory permission update was not acknowledged. Checking current permissions.';
   } finally {
     rootSnapshots.finishMutation();
+    workspacePanel.invalidate();
     // Read back the actual state after the native call settles, successful
     // or not. A failed readback keeps both controls disabled.
     await refresh();
@@ -184,6 +189,7 @@ async function saveBashPolicy(): Promise<void> {
     return;
   }
 
+  workspacePanel.invalidate();
   policyEpoch += 1;
   bashPolicy.disabled = true;
   el('settingsNotice').textContent = 'Updating shell policy...';
@@ -204,6 +210,7 @@ async function saveBashPolicy(): Promise<void> {
   } finally {
     policyEpoch += 1;
     bashPolicy.disabled = false;
+    workspacePanel.invalidate();
   }
   // Read the backend's committed policy AND catalog after successful save,
   // never publish a speculative disable and never restore a stale snapshot.

@@ -38,6 +38,17 @@
       <p class="muted">Review the complete escaped input before allowing. Backslash escapes show non-printable bytes.</p>
       <div class="actions"><button id="allow" disabled>Allow once</button><button id="deny" disabled>Deny</button></div>
     </section>
+
+    <section class="panel" id="workspace-approvals">
+      <h2>Workspace approvals</h2>
+      <p class="muted">Account-owned requests only. Review the complete escaped input. Refresh explicitly to obtain a new review; this does not activate a workspace.</p>
+      <label for="workspace-approval-select">Select a workspace request</label>
+      <select id="workspace-approval-select" disabled><option value="">Select a request to review</option></select>
+      <button id="workspace-approval-refresh" type="button">Refresh workspace approvals</button>
+      <p id="workspace-approval-notice" role="status">Workspace approvals unavailable. Refresh to check.</p>
+      <pre id="workspace-approval-text"></pre>
+      <div class="actions"><button id="workspace-approval-allow" type="button" disabled>Allow once</button><button id="workspace-approval-deny" type="button" disabled>Deny</button></div>
+    </section>
     <section class="panel">
       <h2>WireGuard configuration preview</h2>
       <p>Preview a server-side peer entry. This does not enroll the peer, start VPN or expose a private key.</p>
