@@ -131,6 +131,12 @@ jobs:
         run: cargo run --locked --manifest-path src-tauri/Cargo.toml --features native-webkit-fixture --example native_registry_probe
       - name: Verify actual native WebKit workspace approval preview fence
         run: cargo run --locked --manifest-path src-tauri/Cargo.toml --features native-webkit-fixture --example native_approval_probe
+      - name: Verify bundled production workspace panel in actual WKWebView
+        env:
+          SECURITY_AGENT_FIXTURE_PANEL: '1'
+        run: |
+          node scripts/build-approval-panel-fixture.mjs
+          cargo run --locked --manifest-path src-tauri/Cargo.toml --features native-webkit-fixture --example native_approval_probe
       - name: Build unsigned macOS DMG
         run: npm run build
       - name: Verify the mounted DMG application, bundle identity and Apple Silicon binary
