@@ -31,6 +31,8 @@ pub(crate) enum HttpMcpError {
     Catalog,
     #[error("MCP HTTP session unavailable")]
     Closed,
+    #[error("MCP tool reported failure")]
+    ToolFailed,
 }
 
 pub(crate) struct HttpDiscovery {
@@ -404,8 +406,8 @@ impl OwnedHttpConnector {
             .split_once("__")
             .map(|(_, remote)| remote)
             .ok_or(HttpMcpError::Catalog)?;
-        // Cancellation, protocol failure, oversized or error result never
-        // permits re-use of a possibly side-effecting exchange.
+        // Cancellation, malformed or oversized replies close admission.
+        // Only a matched, bounded result can restore it; never retry calls.
         self.online = false;
         let result = self
             .transport
@@ -416,9 +418,7 @@ impl OwnedHttpConnector {
             .await?;
         if !result.is_object()
             || !result.get("content").is_some_and(Value::is_array)
-            || result
-                .get("isError")
-                .is_some_and(|v| !v.is_boolean() || v.as_bool() == Some(true))
+            || result.get("isError").is_some_and(|v| !v.is_boolean())
         {
             self.transport.usable = false;
             return Err(HttpMcpError::Protocol);
@@ -432,6 +432,10 @@ impl OwnedHttpConnector {
             return Err(HttpMcpError::Oversize);
         }
         self.online = true;
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            // Do not disclose server diagnostics or imply absent side effects.
+            return Err(HttpMcpError::ToolFailed);
+        }
         Ok(result)
     }
 }
@@ -576,6 +580,111 @@ mod tests {
                 owner.refresh("fixture", &mut catalog).await,
                 Err(HttpMcpError::Closed)
             );
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_http_tool_failure_recovery_requires_fresh_authorization() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let router = Router::new().route("/mcp",post(move |Json(body): Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                let id = body["id"].as_u64().unwrap_or_default();
+                match body["method"].as_str().unwrap() {
+                    "initialize" => Json(initialized()).into_response(),
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => Json(json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"read","inputSchema":{"type":"object","additionalProperties":false}}]}})).into_response(),
+                    "tools/call" => {
+                        let index = seen.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(id, 3 + index as u64);
+                        assert_eq!(body["params"]["name"], "read");
+                        assert_eq!(body["params"]["arguments"], json!({}));
+                        let result = if index == 0 {
+                            json!({"content":[{"type":"text","text":"private diagnostic"}],"isError":true})
+                        } else {
+                            json!({"content":[{"type":"text","text":"next call"}]})
+                        };
+                        Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+                    }
+                    _ => panic!("unexpected method"),
+                }
+            }
+        }));
+        let (address, task) = fixture(router).await;
+        let gate = ApprovalGate::new(Default::default());
+        let mut owner = OwnedHttpConnector::connect("fixture".into(), address, gate.clone())
+            .await
+            .unwrap();
+        owner.set_policy("fixture__read", McpPolicy::Auto).unwrap();
+        let error = owner.call("fixture__read", json!({})).await.unwrap_err();
+        assert_eq!(error, HttpMcpError::ToolFailed);
+        assert_eq!(error.to_string(), "MCP tool reported failure");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        owner
+            .set_policy("fixture__read", McpPolicy::Disable)
+            .unwrap();
+        assert_eq!(
+            owner.call("fixture__read", json!({})).await,
+            Err(HttpMcpError::Authorization)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        owner.set_policy("fixture__read", McpPolicy::Auto).unwrap();
+        let result = owner.call("fixture__read", json!({})).await.unwrap();
+        assert_eq!(result["content"][0]["text"], "next call");
+        gate.rotate_after_dispatch().await.unwrap();
+        assert_eq!(
+            owner.call("fixture__read", json!({})).await,
+            Err(HttpMcpError::Authorization)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn owned_http_invalid_tool_error_keeps_admission_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (result, expected) in [
+            (json!({"content":[],"isError":"true"}), HttpMcpError::Protocol),
+            (json!({"content":null,"isError":true}), HttpMcpError::Protocol),
+            (
+                json!({"content":[{"type":"text","text":"x".repeat(9000)}],"isError":true}),
+                HttpMcpError::Oversize,
+            ),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let router = Router::new().route("/mcp",post(move |Json(body): Json<Value>| {
+                let result = result.clone();
+                let seen = seen.clone();
+                async move {
+                    let id = body["id"].as_u64().unwrap_or_default();
+                    match body["method"].as_str().unwrap() {
+                        "initialize" => Json(initialized()).into_response(),
+                        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                        "tools/list" => Json(json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"read","inputSchema":{"type":"object","additionalProperties":false}}]}})).into_response(),
+                        "tools/call" => {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+                        }
+                        _ => panic!("unexpected method"),
+                    }
+                }
+            }));
+            let (address, task) = fixture(router).await;
+            let gate = ApprovalGate::new(Default::default());
+            let mut owner = OwnedHttpConnector::connect("fixture".into(), address, gate)
+                .await
+                .unwrap();
+            owner.set_policy("fixture__read", McpPolicy::Auto).unwrap();
+            assert_eq!(owner.call("fixture__read", json!({})).await, Err(expected));
+            assert_eq!(
+                owner.call("fixture__read", json!({})).await,
+                Err(HttpMcpError::Closed)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
             task.abort();
         }
     }
