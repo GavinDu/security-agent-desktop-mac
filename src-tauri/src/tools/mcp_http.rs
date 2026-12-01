@@ -647,8 +647,14 @@ mod tests {
     async fn owned_http_invalid_tool_error_keeps_admission_closed() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         for (result, expected) in [
-            (json!({"content":[],"isError":"true"}), HttpMcpError::Protocol),
-            (json!({"content":null,"isError":true}), HttpMcpError::Protocol),
+            (
+                json!({"content":[],"isError":"true"}),
+                HttpMcpError::Protocol,
+            ),
+            (
+                json!({"content":null,"isError":true}),
+                HttpMcpError::Protocol,
+            ),
             (
                 json!({"content":[{"type":"text","text":"x".repeat(9000)}],"isError":true}),
                 HttpMcpError::Oversize,
