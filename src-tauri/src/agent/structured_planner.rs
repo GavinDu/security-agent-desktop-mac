@@ -47,9 +47,11 @@ impl Planner for StructuredPlanner<'_> {
         }
         // A replay must retain the exact original prompt and tool authority.
         // Even a narrower allowlist may change the context of released data.
-        if self.scope.as_ref().is_some_and(|(original, names)| {
-            original != prompt || names != allowed_names
-        }) {
+        if self
+            .scope
+            .as_ref()
+            .is_some_and(|(original, names)| original != prompt || names != allowed_names)
+        {
             self.ended = true;
             return Err(());
         }
