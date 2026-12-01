@@ -29,6 +29,8 @@ pub(crate) enum DiscoveryError {
     Deadline,
     #[error("MCP catalog rejected")]
     Catalog,
+    #[error("MCP tool reported failure")]
+    ToolFailed,
 }
 
 pub(crate) struct StdioDiscovery {
@@ -457,10 +459,6 @@ impl OwnedConnector {
         {
             return Err(DiscoveryError::Protocol);
         }
-        if result.get("isError").and_then(Value::as_bool) == Some(true) {
-            // Tool-level errors may carry arbitrary private diagnostics.
-            return Err(DiscoveryError::Protocol);
-        }
         if serde_json::to_vec(&result)
             .map_err(|_| DiscoveryError::Protocol)?
             .len()
@@ -470,6 +468,11 @@ impl OwnedConnector {
         }
         self.child.usable = true;
         self.online = true;
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            // A bounded, matched result completed the exchange. Never expose
+            // its diagnostics or retry; a later call must pass authorization.
+            return Err(DiscoveryError::ToolFailed);
+        }
         Ok(result)
     }
 
@@ -695,6 +698,89 @@ IFS= read -r line
                     .err(),
                 Some(DiscoveryError::Configuration)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_tool_failure_is_redacted_and_allows_a_new_authorized_call() {
+        let script = format!(
+            "{START}{}",
+            r#"
+IFS= read -r line || exit 5
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read","inputSchema":{"type":"object","additionalProperties":false}}]}}'
+IFS= read -r line || exit 6
+case "$line" in *'"id":3'*'"method":"tools/call"'*) ;; *) exit 7 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"private fixture diagnostic"}],"isError":true}}'
+IFS= read -r line || exit 8
+case "$line" in *'"id":4'*'"method":"tools/call"'*) ;; *) exit 9 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"next call"}]}}'
+IFS= read -r line
+"#
+        );
+        let gate = ApprovalGate::new(Default::default());
+        let mut owner = OwnedConnector::connect(
+            "fixture".into(),
+            Path::new("/bin/sh"),
+            &["-c".into(), script],
+            Path::new("/"),
+            gate,
+        )
+        .await
+        .unwrap();
+        owner.set_policy("fixture__read", McpPolicy::Auto).unwrap();
+        let error = owner.call("fixture__read", json!({})).await.unwrap_err();
+        assert_eq!(error, DiscoveryError::ToolFailed);
+        assert_eq!(error.to_string(), "MCP tool reported failure");
+        owner
+            .set_policy("fixture__read", McpPolicy::Disable)
+            .unwrap();
+        assert_eq!(
+            owner.call("fixture__read", json!({})).await,
+            Err(DiscoveryError::Catalog)
+        );
+        owner.set_policy("fixture__read", McpPolicy::Auto).unwrap();
+        let result = owner.call("fixture__read", json!({})).await.unwrap();
+        assert_eq!(result["content"][0]["text"], "next call");
+        owner.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_or_oversized_tool_failure_keeps_connector_unavailable() {
+        for response in [
+            r#"printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[],"isError":"true"}}'"#,
+            r#"printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":null,"isError":true}}'"#,
+            r#"printf '%s' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"'
+printf '%09000d' 0
+printf '%s\n' '"}],"isError":true}}'"#,
+        ] {
+            let script = format!(
+                "{START}{}\n{response}\nIFS= read -r line",
+                r#"
+IFS= read -r line || exit 5
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read","inputSchema":{"type":"object","additionalProperties":false}}]}}'
+IFS= read -r line || exit 6
+"#
+            );
+            let gate = ApprovalGate::new(Default::default());
+            let mut owner = OwnedConnector::connect(
+                "fixture".into(),
+                Path::new("/bin/sh"),
+                &["-c".into(), script],
+                Path::new("/"),
+                gate,
+            )
+            .await
+            .unwrap();
+            owner.set_policy("fixture__read", McpPolicy::Auto).unwrap();
+            assert_eq!(
+                owner.call("fixture__read", json!({})).await,
+                Err(DiscoveryError::Protocol)
+            );
+            assert_eq!(
+                owner.call("fixture__read", json!({})).await,
+                Err(DiscoveryError::Process)
+            );
+            owner.shutdown().await.unwrap();
         }
     }
 
