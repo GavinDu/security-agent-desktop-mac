@@ -114,6 +114,33 @@ impl ApprovalGate {
         epoch: ApprovalEpoch,
         publish: impl FnOnce(Vec<ApprovalRequest>) -> T,
     ) -> Result<T, String> {
+        self.with_pending_epoch(epoch, |pending| {
+            let mut snapshot: Vec<_> = pending
+                .entries
+                .values()
+                .filter(|entry| !entry.sender.is_closed())
+                .map(|entry| entry.request.clone())
+                .collect();
+            snapshot.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            publish(snapshot)
+        })
+    }
+
+    /// Bounded synchronous handoff with no pending Ask metadata copied.
+    /// Trusted callers must not re-enter the gate, defer the handoff or await.
+    pub(crate) fn publish_for_epoch<T>(
+        &self,
+        epoch: ApprovalEpoch,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        self.with_pending_epoch(epoch, |_| publish())
+    }
+
+    fn with_pending_epoch<T>(
+        &self,
+        epoch: ApprovalEpoch,
+        publish: impl FnOnce(&PendingState) -> T,
+    ) -> Result<T, String> {
         let pending = self
             .pending
             .lock()
@@ -121,16 +148,9 @@ impl ApprovalGate {
         if self.shutting_down.load(Ordering::SeqCst) || pending.epoch != epoch {
             return Err("Approval context changed".into());
         }
-        let mut snapshot: Vec<_> = pending
-            .entries
-            .values()
-            .filter(|entry| !entry.sender.is_closed())
-            .map(|entry| entry.request.clone())
-            .collect();
-        snapshot.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-        // Admission precedes the responder; retirement drains this lock
-        // before acknowledging. Already admitted publication cannot be undone.
-        let result = publish(snapshot);
+        // Retirement drains this lock before acknowledging. Already admitted
+        // publication cannot be undone.
+        let result = publish(&pending);
         drop(pending);
         Ok(result)
     }
@@ -487,6 +507,44 @@ mod tests {
         gate.cancel_pending_for_shutdown().unwrap();
         assert!(gate
             .publish_snapshot_for_epoch(epoch, |_| panic!("terminal publication"))
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn metadata_free_publication_holds_epoch_and_denies_stale_or_terminal() {
+        let gate = ApprovalGate::new(HashMap::new());
+        let epoch = gate.current_epoch().unwrap();
+        assert_eq!(
+            gate.publish_for_epoch(epoch, || {
+                assert!(gate.pending.try_lock().is_err());
+                7
+            })
+            .unwrap(),
+            7
+        );
+        let next = gate.rotate_after_dispatch().await.unwrap();
+        assert!(gate
+            .publish_for_epoch(epoch, || panic!("stale handoff"))
+            .is_err());
+        gate.cancel_pending_for_shutdown().unwrap();
+        assert!(gate
+            .publish_for_epoch(next, || panic!("terminal handoff"))
+            .is_err());
+    }
+
+    #[test]
+    fn metadata_free_publication_denies_poisoned_epoch() {
+        let gate = ApprovalGate::new(HashMap::new());
+        let epoch = gate.current_epoch().unwrap();
+        let poisoned = gate.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = poisoned.pending.lock().unwrap();
+            panic!("fixture poison");
+        })
+        .join()
+        .is_err());
+        assert!(gate
+            .publish_for_epoch(epoch, || panic!("poisoned handoff"))
             .is_err());
     }
 
