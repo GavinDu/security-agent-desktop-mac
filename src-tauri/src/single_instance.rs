@@ -304,6 +304,71 @@ mod tests {
         assert!(path.exists());
     }
 
+    // Exercise the actual drop/reacquire path while another thread launches
+    // the test executable. This is a bounded diagnostic, not a deterministic
+    // reproduction of the historical failure. Every failed trial is retained.
+    #[cfg(unix)]
+    #[test]
+    fn singleton_reacquire_during_parallel_process_launches() {
+        const ROUNDS: usize = 16;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let probe_path = dir.path().join("child-probe.lock");
+        let barrier = std::sync::Barrier::new(2);
+        let mut failures = Vec::new();
+
+        std::thread::scope(|scope| {
+            let launcher = scope.spawn(|| {
+                let mut failures = Vec::new();
+                for round in 0..ROUNDS {
+                    barrier.wait();
+                    let result = std::process::Command::new(&executable)
+                        .args([
+                            "--exact",
+                            "single_instance::tests::singleton_child_probe",
+                            "--nocapture",
+                        ])
+                        .env("SECURITY_AGENT_TEST_SINGLETON_PATH", &probe_path)
+                        .env("SECURITY_AGENT_TEST_SINGLETON_EXPECT", "free")
+                        .output();
+                    match result {
+                        Ok(output)
+                            if output.status.success()
+                                && String::from_utf8_lossy(&output.stdout)
+                                    .contains("1 passed") => {}
+                        _ => failures.push(round),
+                    }
+                }
+                failures
+            });
+
+            for round in 0..ROUNDS {
+                let path = dir.path().join(format!("trial-{round}.lock"));
+                let first = InstanceGuard::acquire_at(&path);
+                barrier.wait();
+                match first {
+                    Ok(first) => {
+                        drop(first);
+                        if let Err(error) = InstanceGuard::acquire_at(&path) {
+                            failures.push((round, "reacquire", error));
+                        }
+                    }
+                    Err(error) => failures.push((round, "initial acquire", error)),
+                }
+            }
+
+            let child_failures = launcher.join().unwrap();
+            assert!(
+                child_failures.is_empty(),
+                "Parallel singleton child probes failed in rounds {child_failures:?}"
+            );
+        });
+        assert!(
+            failures.is_empty(),
+            "Parallel singleton lock failures (round, phase, sanitized category): {failures:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_symlinked_containing_directory_without_creating_lock() {
