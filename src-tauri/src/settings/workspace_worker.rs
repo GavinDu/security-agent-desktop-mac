@@ -231,6 +231,37 @@ impl WorkspaceCatalogReceipt {
         self.ensure_current()?;
         Ok(self.functions)
     }
+
+    /// Consume the receipt at a bounded synchronous trusted handoff.
+    /// Lock order: workspace control then approval pending-map. The caller
+    /// must perform the handoff here, not enqueue it or re-enter either lock.
+    /// This primitive is not itself an IPC/HTTP transport.
+    pub(crate) fn publish<T>(
+        self,
+        publish: impl FnOnce(&[serde_json::Value]) -> T,
+    ) -> Result<T, String> {
+        let control = self
+            .client
+            .signal
+            .lock()
+            .map_err(|_| "Workspace catalog unavailable")?;
+        let active = control
+            .active
+            .as_ref()
+            .filter(|active| {
+                !control.stopping
+                    && active.session == self.signal.session
+                    && Arc::ptr_eq(&active.gate, &self.signal.gate)
+                    && control.catalog_revision == self.revision
+            })
+            .ok_or("Workspace catalog unavailable")?;
+        let result = active
+            .gate
+            .publish_for_epoch(self.epoch, || publish(&self.functions))
+            .map_err(|_| "Workspace catalog unavailable".to_owned());
+        drop(control);
+        result
+    }
 }
 
 /// A completed run is not transferable to another account or epoch.
@@ -1136,6 +1167,56 @@ IFS= read -r line
         let last = worker.catalog_receipt(third.session()).await.unwrap();
         worker.stop().await.unwrap();
         assert!(last.into_functions().is_err());
+    }
+
+    #[tokio::test]
+    async fn catalog_publication_holds_control_and_denies_stale_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let a = worker.enroll().await.unwrap();
+        let b = worker.enroll().await.unwrap();
+        let first = worker.activate(a).await.unwrap();
+        let session = first.session();
+        worker
+            .add_stdio(
+                session,
+                "local".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), CHILD.into()],
+                "/".into(),
+            )
+            .await
+            .unwrap();
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Ask)
+            .await
+            .unwrap();
+        let live = worker.catalog_receipt(session).await.unwrap();
+        let client = live.client.clone();
+        live.publish(|functions| {
+            assert!(client.signal.try_lock().is_err());
+            assert_eq!(functions.len(), 1);
+            assert_eq!(functions[0]["function"]["name"], "local__read");
+        })
+        .unwrap();
+        let stale = worker.catalog_receipt(session).await.unwrap();
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Disable)
+            .await
+            .unwrap();
+        assert!(stale.publish(|_| panic!("stale revision")).is_err());
+        let stale = worker.catalog_receipt(session).await.unwrap();
+        let second = worker.replace(&first, b).await.unwrap();
+        assert!(stale.publish(|_| panic!("stale session")).is_err());
+        let stale = worker.catalog_receipt(second.session()).await.unwrap();
+        second.gate().rotate_after_dispatch().await.unwrap();
+        assert!(stale.publish(|_| panic!("stale epoch")).is_err());
+        let third = worker.replace(&second, a).await.unwrap();
+        let last = worker.catalog_receipt(third.session()).await.unwrap();
+        worker.stop().await.unwrap();
+        assert!(last.publish(|_| panic!("terminal session")).is_err());
     }
 
     #[tokio::test]
