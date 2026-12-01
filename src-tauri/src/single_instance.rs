@@ -18,6 +18,20 @@ pub struct InstanceGuard {
     _lock: File,
 }
 
+// Release at the existing guard lifetime boundary, not at a window event.
+// On Unix a forked child can temporarily retain the open-file description
+// even with O_CLOEXEC. Explicit unlock releases that description before close.
+#[cfg(unix)]
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if self._lock.unlock().is_err() {
+            // Closing the owned descriptor remains the fallback. Do not unlink
+            // the persistent inode, retry acquisition, or expose path details.
+            eprintln!("Desktop instance lock release unconfirmed");
+        }
+    }
+}
+
 impl InstanceGuard {
     // The GUI host owns private user Keychain and approved shell/filesystem
     // capabilities. A future launchd VPN service is a separate process and
@@ -214,8 +228,10 @@ mod tests {
     fn duplicate_open_description_retains_lock_until_last_close() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop-instance.lock");
-        let first = InstanceGuard::acquire_at(&path).unwrap();
-        let inherited = first._lock.try_clone().unwrap();
+        // Raw file deliberately models the former close-only guard behavior.
+        let first = InstanceGuard::open_lock_in_pinned_directory(dir.path(), &path).unwrap();
+        first.try_lock().unwrap();
+        let inherited = first.try_clone().unwrap();
         drop(first);
         assert!(matches!(
             InstanceGuard::acquire_at(&path),
@@ -228,12 +244,11 @@ mod tests {
         assert!(path.exists());
     }
 
-    // Explicit unlock is a candidate mitigation, not the production
-    // behavior: show that it releases the shared lock even while the
-    // modeled inherited descriptor is still open.
+    // Production guard teardown must release the shared lock even while
+    // the modeled inherited descriptor is still open.
     #[cfg(unix)]
     #[test]
-    fn explicit_unlock_releases_shared_description_without_unlinking() {
+    fn guard_drop_releases_shared_description_without_unlinking() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop-instance.lock");
         let first = InstanceGuard::acquire_at(&path).unwrap();
@@ -242,7 +257,6 @@ mod tests {
             InstanceGuard::acquire_at(&path),
             Err(error) if error == ALREADY_RUNNING
         ));
-        first._lock.unlock().unwrap();
         drop(first);
         let second = InstanceGuard::acquire_at(&path).unwrap();
         drop(inherited);
