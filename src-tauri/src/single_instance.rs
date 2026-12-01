@@ -334,8 +334,8 @@ mod tests {
                     match result {
                         Ok(output)
                             if output.status.success()
-                                && String::from_utf8_lossy(&output.stdout)
-                                    .contains("1 passed") => {}
+                                && String::from_utf8_lossy(&output.stdout).contains("1 passed") => {
+                        }
                         _ => failures.push(round),
                     }
                 }
