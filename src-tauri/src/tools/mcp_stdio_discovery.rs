@@ -226,6 +226,8 @@ impl StdioDiscovery {
 /// This is a trusted-host component, not a production IPC route.
 pub(crate) struct OwnedConnector {
     connector: String,
+    executable: String,
+    working_directory: String,
     child: StdioDiscovery,
     authority: McpAuthority,
     gate: Arc<ApprovalGate>,
@@ -278,9 +280,20 @@ impl OwnedConnector {
     ) -> Result<Self, DiscoveryError> {
         gate.ensure_epoch(epoch)
             .map_err(|_| DiscoveryError::Catalog)?;
+        // Refuse lossy or unbounded destination metadata before spawning.
+        let display_path = |path: &Path| {
+            path.to_str()
+                .filter(|text| text.len() <= 4096)
+                .map(str::to_owned)
+                .ok_or(DiscoveryError::Configuration)
+        };
+        let executable_display = display_path(executable)?;
+        let working_directory = display_path(cwd)?;
         let child = StdioDiscovery::spawn(executable, args, cwd)?;
         Ok(Self {
             connector,
+            executable: executable_display,
+            working_directory,
             child,
             authority: McpAuthority::default(),
             gate,
@@ -393,8 +406,13 @@ impl OwnedConnector {
         if plan.policy() == McpPolicy::Ask {
             // Escapes preserve every byte, including non-ASCII and backslash.
             // Shared gate rejects any preview that cannot be shown in full.
-            let bytes =
-                serde_json::to_vec(plan.arguments()).map_err(|_| DiscoveryError::Catalog)?;
+            let bytes = serde_json::to_vec(&json!({
+                "executable": self.executable,
+                "working_directory": self.working_directory,
+                "tool": plan.function(),
+                "arguments": plan.arguments()
+            }))
+            .map_err(|_| DiscoveryError::Catalog)?;
             let preview: String = bytes
                 .iter()
                 .flat_map(|&byte| std::ascii::escape_default(byte))
@@ -608,7 +626,7 @@ IFS= read -r line
             "fixture".into(),
             Path::new("/bin/sh"),
             &["-c".into(), script],
-            Path::new("/"),
+            Path::new("/tmp"),
             gate.clone(),
         )
         .await
@@ -622,9 +640,21 @@ IFS= read -r line
             owner.call("fixture__read", json!({"bad":"ok"})).await,
             Err(DiscoveryError::Catalog)
         );
+        let expected_preview: String = serde_json::to_vec(&json!({
+            "executable": "/bin/sh",
+            "working_directory": "/tmp",
+            "tool": "fixture__read",
+            "arguments": {"query": "ok"}
+        }))
+        .unwrap()
+        .iter()
+        .flat_map(|&byte| std::ascii::escape_default(byte))
+        .map(char::from)
+        .collect();
         let deny = async {
             let request = events.recv().await.unwrap();
             assert_eq!(request.tool, "fixture__read");
+            assert_eq!(request.preview, expected_preview);
             assert!(
                 gate.resolve(uuid::Uuid::parse_str(&request.id).unwrap(), false)
                     .await
@@ -634,6 +664,7 @@ IFS= read -r line
         assert_eq!(result, Err(DiscoveryError::Catalog));
         let approve = async {
             let request = events.recv().await.unwrap();
+            assert_eq!(request.preview, expected_preview);
             assert!(
                 gate.resolve(uuid::Uuid::parse_str(&request.id).unwrap(), true)
                     .await
@@ -643,6 +674,28 @@ IFS= read -r line
             tokio::join!(owner.call("fixture__read", json!({"query":"ok"})), approve);
         assert_eq!(result.unwrap()["content"][0]["text"], "fixture");
         owner.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn owned_connector_refuses_unrepresentable_destination_before_spawn() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let invalid = Path::new(std::ffi::OsStr::from_bytes(b"/bad\xff"));
+        let long = format!("/{}", "x".repeat(4096));
+        for (executable, cwd) in [
+            (invalid, Path::new("/")),
+            (Path::new("/bin/sh"), invalid),
+            (Path::new(&long), Path::new("/")),
+            (Path::new("/bin/sh"), Path::new(&long)),
+        ] {
+            let gate = ApprovalGate::new(Default::default());
+            assert_eq!(
+                OwnedConnector::connect("fixture".into(), executable, &[], cwd, gate)
+                    .await
+                    .err(),
+                Some(DiscoveryError::Configuration)
+            );
+        }
     }
 
     #[tokio::test]
