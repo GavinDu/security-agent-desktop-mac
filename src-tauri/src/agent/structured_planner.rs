@@ -19,6 +19,7 @@ pub(crate) struct StructuredPlanner<'a> {
     provider: &'a LocalModelProvider,
     catalog: &'a McpCatalog,
     calls: Vec<ProviderCall>,
+    scope: Option<(String, BTreeSet<String>)>,
     ended: bool,
 }
 
@@ -28,6 +29,7 @@ impl<'a> StructuredPlanner<'a> {
             provider,
             catalog,
             calls: Vec::new(),
+            scope: None,
             ended: false,
         }
     }
@@ -40,8 +42,20 @@ impl Planner for StructuredPlanner<'_> {
         allowed_names: &BTreeSet<String>,
         observations: &[Observation],
     ) -> Result<ModelStep, ()> {
-        if self.ended
-            || prompt.trim().is_empty()
+        if self.ended {
+            return Err(());
+        }
+        // A replay must retain the exact original prompt and tool authority.
+        // Even a narrower allowlist may change the context of released data.
+        if self
+            .scope
+            .as_ref()
+            .is_some_and(|(original, names)| original != prompt || names != allowed_names)
+        {
+            self.ended = true;
+            return Err(());
+        }
+        if prompt.trim().is_empty()
             || prompt.len() > MAX_PROMPT_BYTES
             || self.calls.len() != observations.len()
             || self.calls.len() > MAX_CALLS
@@ -61,6 +75,10 @@ impl Planner for StructuredPlanner<'_> {
             .collect();
         if tools.len() != allowed_names.len() {
             return Err(());
+        }
+
+        if self.scope.is_none() {
+            self.scope = Some((prompt.to_owned(), allowed_names.clone()));
         }
 
         // The caller supplies only observations accepted by the loop's
@@ -260,6 +278,68 @@ mod tests {
             parse_step(answer.to_string().as_bytes()),
             Ok(ModelStep::Answer(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_changed_prompt_or_allowlist_without_http() {
+        for variant in 0..3 {
+            let mut catalog = catalog();
+            catalog
+                .replace_connector(
+                    "extra",
+                    vec![McpDescriptor {
+                        name: "read".into(),
+                        description: None,
+                        input_schema: json!({"type":"object","additionalProperties":false}),
+                    }],
+                )
+                .unwrap();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let seen = requests.clone();
+            let router = Router::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let seen = seen.clone();
+                    async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        Json(reply(r#"{"query":"x"}"#))
+                    }
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+                panic!("IPv4 fixture");
+            };
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+            let provider = LocalModelProvider::for_test(address);
+            let mut planner = StructuredPlanner::new(&provider, &catalog);
+            let narrow = BTreeSet::from(["fixture__read".into()]);
+            let wide = BTreeSet::from(["fixture__read".into(), "extra__read".into()]);
+            let original = if variant == 1 { &wide } else { &narrow };
+            let ModelStep::Call(call) = planner.next("question", original, &[]).await.unwrap()
+            else {
+                panic!("expected tool call");
+            };
+            let observations = [Observation {
+                id: call.id,
+                name: call.name,
+                text: "PRIVATE_FIXTURE".into(),
+            }];
+            let (prompt, changed) = match variant {
+                0 => ("different question", original),
+                1 => ("question", &narrow),
+                _ => ("question", &wide),
+            };
+            assert!(planner.next(prompt, changed, &observations).await.is_err());
+            assert!(planner
+                .next("question", original, &observations)
+                .await
+                .is_err());
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            server.abort();
+        }
     }
 
     struct FixtureExecutor {
