@@ -585,6 +585,45 @@ impl ToolRegistry {
         .collect()
     }
 
+    // Called only after exact-epoch approval and path reauthorization. The
+    // injected read is private; production uses the pinned FD reader below.
+    #[cfg(unix)]
+    async fn read_approved_file(
+        &self,
+        epoch: crate::tools::approvals::ApprovalEpoch,
+        path: PathBuf,
+        read: impl FnOnce(&File, &Path) -> Result<String, String> + Send + 'static,
+    ) -> Result<String, String> {
+        // Approval dispatch before root admission; neither spans an Ask.
+        let dispatch = self.gate.try_owned_dispatch_for_epoch(epoch)?;
+        self.ensure_no_pending_clear()?;
+        let (read_slot, read_gate) = self.admit_scoped_read().await?;
+        self.gate.ensure_epoch(epoch)?;
+        if self.gate.policy("filesystem__read_file") == Policy::Disable {
+            return Err("Tool disabled by policy".into());
+        }
+        let read_generation = self.root_generation.load(Ordering::Acquire);
+        let roots = Arc::clone(&self.roots);
+        let text = wait_for_file_worker(
+            tokio::task::spawn_blocking(move || {
+                // Cancellation detaches this worker, not its original leases.
+                // Drop root admission and capacity before approval dispatch.
+                let _dispatch = dispatch;
+                let _read_slot = read_slot;
+                let _read_gate = read_gate;
+                Self::scoped_read_with_lease(&roots, &path, read)
+            }),
+            FILE_WORKER_WAIT,
+            "Approved file read timed out; worker may still be active",
+        )
+        .await?
+        .map_err(|_| "Approved file read task failed")??;
+        // Point-in-time checks only; actual delivery retains its own fence.
+        self.ensure_current_file_result(read_generation)?;
+        self.gate.ensure_epoch(epoch)?;
+        Ok(text)
+    }
+
     pub async fn invoke(&self, call: ToolCall) -> Result<Value, String> {
         self.ensure_running()?;
         // Bind preflight, approval and dispatch to the same trusted incarnation.
@@ -611,45 +650,14 @@ impl ToolRegistry {
                     .await?;
                 self.reauthorize_after_approval("filesystem__read_file", &path)
                     .await?;
-                // No approval dispatch lease spans the interactive Ask.
-                // Fail fast behind a queued rotation; acquire before root admission.
-                let _dispatch = self.gate.try_dispatch_for_epoch(epoch)?;
-                self.ensure_no_pending_clear()?;
                 #[cfg(unix)]
-                let (read_slot, read_gate) = self.admit_scoped_read().await?;
-                self.gate.ensure_epoch(epoch)?;
-                if self.gate.policy("filesystem__read_file") == Policy::Disable {
-                    return Err("Tool disabled by policy".into());
-                }
-                // Once fair admission is held, no writer can publish until
-                // the blocking worker releases it. Capture a trusted epoch.
-                #[cfg(unix)]
-                let read_generation = self.root_generation.load(Ordering::Acquire);
-                // A separate caller may revoke roots between approval and
-                // the blocking worker. Resolve the CURRENT pinned grant and
-                // retain its read lease through the entire bounded read.
-                #[cfg(unix)]
-                let roots = Arc::clone(&self.roots);
-                #[cfg(unix)]
-                let read_path = path.clone();
-                #[cfg(unix)]
-                let text = wait_for_file_worker(
-                    tokio::task::spawn_blocking(move || {
-                        // Owned guard and capacity remain held even if requester
-                        // drops its JoinHandle before this FD read completes.
-                        let _read_slot = read_slot;
-                        let _read_gate = read_gate;
-                        Self::scoped_read_with_lease(&roots, &read_path, |fd, relative| {
-                            crate::tools::pinned_read::read_scoped_file(fd, relative)
-                        })
-                    }),
-                    FILE_WORKER_WAIT,
-                    "Approved file read timed out; worker may still be active",
-                )
-                .await?
-                .map_err(|_| "Approved file read task failed")??;
-                #[cfg(unix)]
-                self.ensure_current_file_result(read_generation)?;
+                let text = self
+                    .read_approved_file(
+                        epoch,
+                        path.clone(),
+                        crate::tools::pinned_read::read_scoped_file,
+                    )
+                    .await?;
                 #[cfg(not(unix))]
                 let text: String = return Err("Scoped reads require Unix".into());
                 Ok(json!({ "path": path, "content": text }))
@@ -1499,6 +1507,88 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn canceled_file_caller_retains_original_dispatch_until_worker_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("canary.txt");
+        std::fs::write(&file, "private").unwrap();
+        let file = file.canonicalize().unwrap();
+        let gate = ApprovalGate::new(HashMap::new());
+        let registry = Arc::new(ToolRegistry::new(
+            ToolRegistry::canonical_roots(&[root.path().to_string_lossy().into_owned()]).unwrap(),
+            gate.clone(),
+        ));
+        let epoch = gate.current_epoch().unwrap();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let caller = tokio::spawn({
+            let registry = registry.clone();
+            let file = file.clone();
+            async move {
+                registry
+                    .read_approved_file(epoch, file, move |fd, relative| {
+                        entered_tx.send(()).unwrap();
+                        release_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .map_err(|_| "Fixture expired".to_owned())?;
+                        crate::tools::pinned_read::read_scoped_file(fd, relative)
+                    })
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            registry.read_slots.available_permits(),
+            MAX_ADMITTED_FILE_READS - 1
+        );
+        assert!(registry.root_admission.try_write().is_err());
+
+        let rotation = gate.rotate_after_dispatch();
+        tokio::pin!(rotation);
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(
+                    std::future::Future::poll(rotation.as_mut(), cx).is_pending(),
+                )
+            })
+            .await
+        );
+        assert!(gate.ensure_epoch(epoch).is_ok());
+        assert!(gate.try_owned_dispatch_for_epoch(epoch).is_err());
+
+        release_tx.send(()).unwrap();
+        let fresh = tokio::time::timeout(Duration::from_secs(2), rotation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(gate.ensure_epoch(epoch).is_err());
+        assert_eq!(
+            registry.read_slots.available_permits(),
+            MAX_ADMITTED_FILE_READS
+        );
+        assert!(registry.root_admission.try_write().is_ok());
+        assert_eq!(
+            registry
+                .read_approved_file(epoch, file.clone(), |_, _| panic!("stale read"))
+                .await
+                .unwrap_err(),
+            "Approval context changed"
+        );
+        assert_eq!(
+            registry
+                .read_approved_file(fresh, file, crate::tools::pinned_read::read_scoped_file)
+                .await
+                .unwrap(),
+            "private"
+        );
     }
 
     #[cfg(unix)]

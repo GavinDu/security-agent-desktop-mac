@@ -25,7 +25,12 @@ test('catalog is not treated as authorization; Disabled still gates invoke (#150
   assert.match(invoke, /let epoch = self\.gate\.current_epoch\(\)\?;/);
   assert.match(invoke, /self\.gate\s*\.require_for_epoch\(\s*epoch,\s*"filesystem__read_file"/);
   assert.match(invoke, /self\.gate\s*\.require_for_epoch\(\s*epoch,\s*"bash__run"/);
-  assert.equal([...invoke.matchAll(/self\.gate\.try_dispatch_for_epoch\(epoch\)\?/g)].length, 2);
+  assert.equal([...invoke.matchAll(/self\.gate\.try_dispatch_for_epoch\(epoch\)\?/g)].length, 1);
+  assert.match(invoke, /\.read_approved_file\(\s*epoch,/);
+  const worker = registry.slice(registry.indexOf('async fn read_approved_file('), registry.indexOf('pub async fn invoke('));
+  assert.match(worker, /let dispatch = self\.gate\.try_owned_dispatch_for_epoch\(epoch\)\?;/);
+  assert.match(worker, /spawn_blocking\(move \|\| \{[\s\S]*?let _dispatch = dispatch;/);
+  assert.match(registry, /fn canceled_file_caller_retains_original_dispatch_until_worker_exit\(\)/);
   assert.doesNotMatch(invoke, /self\.gate\s*\.require\(/);
   assert.match(registry, /fn queued_epoch_rotation_denies_approved_builtin_dispatch\(\)/);
   assert.match(server, /request\.uri\(\)\.path\(\) != "\/health"/);
