@@ -587,7 +587,8 @@ impl ToolRegistry {
 
     pub async fn invoke(&self, call: ToolCall) -> Result<Value, String> {
         self.ensure_running()?;
-        self.gate.ensure_running()?;
+        // Bind preflight, approval and dispatch to the same trusted incarnation.
+        let epoch = self.gate.current_epoch()?;
         if !Self::is_known(&call.name) {
             return Err("Unknown tool".into());
         }
@@ -599,7 +600,8 @@ impl ToolRegistry {
                     .allowed_path_for_tool(PathBuf::from(&input.path), false)
                     .await?;
                 self.gate
-                    .require(
+                    .require_for_epoch(
+                        epoch,
                         "filesystem__read_file",
                         &format!(
                             "path=\"{}\"",
@@ -609,8 +611,16 @@ impl ToolRegistry {
                     .await?;
                 self.reauthorize_after_approval("filesystem__read_file", &path)
                     .await?;
+                // No approval dispatch lease spans the interactive Ask.
+                // Fail fast behind a queued rotation; acquire before root admission.
+                let _dispatch = self.gate.try_dispatch_for_epoch(epoch)?;
+                self.ensure_no_pending_clear()?;
                 #[cfg(unix)]
                 let (read_slot, read_gate) = self.admit_scoped_read().await?;
+                self.gate.ensure_epoch(epoch)?;
+                if self.gate.policy("filesystem__read_file") == Policy::Disable {
+                    return Err("Tool disabled by policy".into());
+                }
                 // Once fair admission is held, no writer can publish until
                 // the blocking worker releases it. Capture a trusted epoch.
                 #[cfg(unix)]
@@ -654,7 +664,8 @@ impl ToolRegistry {
                     .allowed_path_for_tool(PathBuf::from(&input.cwd), true)
                     .await?;
                 self.gate
-                    .require(
+                    .require_for_epoch(
+                        epoch,
                         "bash__run",
                         &format!(
                             "command=\"{}\"; cwd=\"{}\"",
@@ -665,6 +676,12 @@ impl ToolRegistry {
                     .await?;
                 self.reauthorize_after_approval("bash__run", &directory)
                     .await?;
+                let _dispatch = self.gate.try_dispatch_for_epoch(epoch)?;
+                self.ensure_no_pending_clear()?;
+                self.gate.ensure_epoch(epoch)?;
+                if self.gate.policy("bash__run") == Policy::Disable {
+                    return Err("Tool disabled by policy".into());
+                }
                 run_approved_shell(input.command, directory).await
             }
             _ => Err("Unknown tool".into()),
@@ -1794,6 +1811,88 @@ mod tests {
         );
         let _ = reg.invoke(ToolCall {name:"bash__run".into(), arguments:json!({"cwd":root.path(),"command":format!("touch {}", marker.display())})}).await;
         assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queued_epoch_rotation_denies_approved_builtin_dispatch() {
+        for name in ["filesystem__read_file", "bash__run"] {
+            let root = tempfile::tempdir().unwrap();
+            let document = root.path().join("fixture.txt");
+            let marker = root.path().join("must-not-run");
+            std::fs::write(&document, "fixture content").unwrap();
+            let gate = ApprovalGate::new(HashMap::from([(name.into(), Policy::Ask)]));
+            let registry = Arc::new(ToolRegistry::new(
+                ToolRegistry::canonical_roots(&[root.path().to_string_lossy().into_owned()])
+                    .unwrap(),
+                gate.clone(),
+            ));
+            let arguments = if name == "filesystem__read_file" {
+                json!({"path":document})
+            } else {
+                json!({"cwd":root.path(),"command":format!("touch '{}'", marker.display())})
+            };
+            let mut listener = gate.subscribe();
+            let epoch = gate.current_epoch().unwrap();
+            let blocker = gate.dispatch_for_epoch(epoch).await.unwrap();
+            let pending = tokio::spawn({
+                let registry = registry.clone();
+                let arguments = arguments.clone();
+                async move {
+                    registry
+                        .invoke(ToolCall {
+                            name: name.into(),
+                            arguments,
+                        })
+                        .await
+                }
+            });
+            let event = tokio::time::timeout(Duration::from_secs(3), listener.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Poll the writer once while the existing reader holds the gate.
+            // The original epoch remains current but later readers must fail.
+            let rotation = gate.rotate_after_dispatch();
+            tokio::pin!(rotation);
+            assert!(
+                std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(rotation.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await
+            );
+            assert!(gate.ensure_epoch(epoch).is_ok());
+            assert!(
+                gate.resolve(uuid::Uuid::parse_str(&event.id).unwrap(), true)
+                    .await
+            );
+            let result = tokio::time::timeout(Duration::from_secs(3), pending)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.unwrap_err(), "Approval context unavailable");
+            assert!(!marker.exists());
+
+            drop(blocker);
+            rotation.await.unwrap();
+            assert!(gate.ensure_epoch(epoch).is_err());
+            gate.set_policy(name, Policy::Auto);
+            let result = registry
+                .invoke(ToolCall {
+                    name: name.into(),
+                    arguments,
+                })
+                .await
+                .unwrap();
+            if name == "filesystem__read_file" {
+                assert_eq!(result["content"], "fixture content");
+            } else {
+                assert!(marker.exists());
+            }
+        }
     }
 
     #[tokio::test]
