@@ -47,7 +47,7 @@ struct PendingState {
 pub struct ApprovalGate {
     policies: RwLock<HashMap<String, Policy>>,
     pending: Mutex<PendingState>,
-    dispatch: AsyncRwLock<()>,
+    dispatch: Arc<AsyncRwLock<()>>,
     /// Monotonic lifecycle close; never accept a new approval after Exit.
     shutting_down: AtomicBool,
     events: broadcast::Sender<ApprovalRequest>,
@@ -82,7 +82,7 @@ impl ApprovalGate {
                 epoch: ApprovalEpoch(Uuid::new_v4()),
                 entries: HashMap::new(),
             }),
-            dispatch: AsyncRwLock::new(()),
+            dispatch: Arc::new(AsyncRwLock::new(())),
             shutting_down: AtomicBool::new(false),
             events,
         })
@@ -304,6 +304,19 @@ impl ApprovalGate {
         let lease = self
             .dispatch
             .try_read()
+            .map_err(|_| "Approval context unavailable")?;
+        self.ensure_epoch(epoch)?;
+        Ok(lease)
+    }
+
+    /// Blocking file work may outlive the canceled request future. Transfer
+    /// this owned lease to the worker; never keep it across interactive Ask.
+    pub(crate) fn try_owned_dispatch_for_epoch(
+        &self,
+        epoch: ApprovalEpoch,
+    ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, String> {
+        let lease = Arc::clone(&self.dispatch)
+            .try_read_owned()
             .map_err(|_| "Approval context unavailable")?;
         self.ensure_epoch(epoch)?;
         Ok(lease)
