@@ -13,15 +13,14 @@ test('post-approval policy and grant changes deny stale shell/file dispatch (#12
   assert.match(source, /async fn revoked_root_after_approval_request_cannot_launch_bash/);
   assert.match(source, /async fn disabling_file_tool_during_approval_denies_stale_approval/);
   assert.match(source, /async fn replacing_approved_file_name_during_approval_is_denied/);
-  const requireEnd = source.indexOf('.await?;', source.indexOf('.require("filesystem__read_file"'));
-  const fileRecheck = source.indexOf('self.reauthorize_after_approval("filesystem__read_file", &path)', requireEnd);
-  const fileSpawn = source.indexOf('tokio::task::spawn_blocking', fileRecheck);
-  assert.ok(requireEnd > 0 && fileRecheck > requireEnd && fileSpawn > fileRecheck);
-  const shellRecheck = source.indexOf('self.reauthorize_after_approval("bash__run", &directory)');
-  // The shell now starts inside an independently owned cancellation-safe
-  // process-group worker; assert the authorization check precedes dispatch.
-  const shellDispatch = source.indexOf('run_approved_shell(input.command, directory).await', shellRecheck);
-  const shellLauncher = source.indexOf('Command::new("/bin/sh")');
-  assert.ok(shellRecheck > 0 && shellDispatch > shellRecheck);
-  assert.ok(shellLauncher > 0, 'worker must own the actual /bin/sh launch');
+  const invoke = source.slice(source.indexOf('pub async fn invoke('), source.indexOf('fn parse_object_arguments'));
+  const file = invoke.slice(invoke.indexOf('"filesystem__read_file" => {'), invoke.indexOf('"bash__run" => {'));
+  const shell = invoke.slice(invoke.indexOf('"bash__run" => {'));
+  assert.match(file, /let admitted = self\s*\.gate\s*\.require_policy_for_epoch\(\s*epoch,\s*"filesystem__read_file"[\s\S]*?\.await\?;[\s\S]*?self\.reauthorize_after_approval\("filesystem__read_file", &path\)\s*\.await\?;[\s\S]*?\.read_approved_file\(\s*epoch,\s*admitted,/);
+  assert.match(shell, /let admitted = self\s*\.gate\s*\.require_policy_for_epoch\(\s*epoch,\s*"bash__run"[\s\S]*?\.await\?;[\s\S]*?self\.reauthorize_after_approval\("bash__run", &directory\)\s*\.await\?;[\s\S]*?\.dispatch_approved_shell\(epoch, admitted,/);
+  const fileWorker = source.slice(source.indexOf('async fn read_approved_file('), source.indexOf('async fn dispatch_approved_shell('));
+  assert.match(fileWorker, /ensure_dispatch_policy\("filesystem__read_file", admitted\)\?;[\s\S]*?tokio::task::spawn_blocking\(move \|\| \{[\s\S]*?approval\.ensure_dispatch_policy\("filesystem__read_file", admitted\)\?;[\s\S]*?Self::scoped_read_with_lease/);
+  const shellWorker = source.slice(source.indexOf('async fn dispatch_approved_shell('), source.indexOf('pub async fn invoke('));
+  assert.match(shellWorker, /ensure_dispatch_policy\("bash__run", admitted\)\?;[\s\S]*?run_approved_shell\(command, directory/);
+  assert.match(source, /Command::new\("\/bin\/sh"\)/);
 });
