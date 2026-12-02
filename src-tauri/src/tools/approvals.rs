@@ -342,8 +342,31 @@ impl ApprovalGate {
         tool: &str,
         preview: &str,
     ) -> Result<(), String> {
-        self.require_policy(epoch, self.policy(tool), tool, preview)
+        self.require_policy_for_epoch(epoch, tool, preview)
             .await
+            .map(|_| ())
+    }
+
+    /// Preserve the exact policy that actually authorized this request.
+    pub(crate) async fn require_policy_for_epoch(
+        &self,
+        epoch: ApprovalEpoch,
+        tool: &str,
+        preview: &str,
+    ) -> Result<Policy, String> {
+        let policy = self.policy(tool);
+        self.require_policy(epoch, policy, tool, preview).await?;
+        Ok(policy)
+    }
+
+    /// Point-in-time dispatch check, not a lock over effects. A previous
+    /// Auto decision cannot satisfy a newly required interactive approval.
+    pub(crate) fn ensure_dispatch_policy(&self, tool: &str, admitted: Policy) -> Result<(), String> {
+        match (admitted, self.policy(tool)) {
+            (_, Policy::Disable) | (Policy::Disable, _) => Err("Tool disabled by policy".into()),
+            (Policy::Auto, Policy::Ask) => Err("Tool now requires approval".into()),
+            _ => Ok(()),
+        }
     }
 
     /// Point-in-time only; live lifecycle must fence actual sends.

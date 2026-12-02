@@ -37,7 +37,7 @@ test('revocation acknowledgment waits for complete FD-relative file read (#164)'
   assert.doesNotMatch(lease, /drop\(grants\)/);
   const worker = registry.slice(registry.indexOf('async fn read_approved_file('), registry.indexOf('pub async fn invoke('));
   assert.match(worker, /tokio::task::spawn_blocking\(move \|\| \{[\s\S]*?Self::scoped_read_with_lease\(&roots, &path, read\)/);
-  assert.match(invoke, /\.read_approved_file\(\s*epoch,\s*path\.clone\(\),\s*crate::tools::pinned_read::read_scoped_file,/);
+  assert.match(invoke, /\.read_approved_file\(\s*epoch,\s*admitted,\s*path\.clone\(\),\s*crate::tools::pinned_read::read_scoped_file,/);
   assert.doesNotMatch(invoke, /tokio::fs::read\(|self\.scoped_read_grant\(&path\)/);
   assert.match(registry, /fn acknowledged_root_revoke_waits_for_inflight_scoped_file_read/);
   assert.match(registry, /fn revoked_root_precedes_any_queued_scoped_read/);

@@ -591,6 +591,7 @@ impl ToolRegistry {
     async fn read_approved_file(
         &self,
         epoch: crate::tools::approvals::ApprovalEpoch,
+        admitted: Policy,
         path: PathBuf,
         read: impl FnOnce(&File, &Path) -> Result<String, String> + Send + 'static,
     ) -> Result<String, String> {
@@ -599,9 +600,9 @@ impl ToolRegistry {
         self.ensure_no_pending_clear()?;
         let (read_slot, read_gate) = self.admit_scoped_read().await?;
         self.gate.ensure_epoch(epoch)?;
-        if self.gate.policy("filesystem__read_file") == Policy::Disable {
-            return Err("Tool disabled by policy".into());
-        }
+        self.gate
+            .ensure_dispatch_policy("filesystem__read_file", admitted)?;
+        let approval = self.gate.clone();
         let read_generation = self.root_generation.load(Ordering::Acquire);
         let roots = Arc::clone(&self.roots);
         let text = wait_for_file_worker(
@@ -611,6 +612,8 @@ impl ToolRegistry {
                 let _dispatch = dispatch;
                 let _read_slot = read_slot;
                 let _read_gate = read_gate;
+                approval.ensure_epoch(epoch)?;
+                approval.ensure_dispatch_policy("filesystem__read_file", admitted)?;
                 Self::scoped_read_with_lease(&roots, &path, read)
             }),
             FILE_WORKER_WAIT,
@@ -622,6 +625,20 @@ impl ToolRegistry {
         self.ensure_current_file_result(read_generation)?;
         self.gate.ensure_epoch(epoch)?;
         Ok(text)
+    }
+
+    async fn dispatch_approved_shell(
+        &self,
+        epoch: crate::tools::approvals::ApprovalEpoch,
+        admitted: Policy,
+        command: String,
+        directory: PathBuf,
+    ) -> Result<Value, String> {
+        let _dispatch = self.gate.try_dispatch_for_epoch(epoch)?;
+        self.ensure_no_pending_clear()?;
+        self.gate.ensure_epoch(epoch)?;
+        self.gate.ensure_dispatch_policy("bash__run", admitted)?;
+        run_approved_shell(command, directory).await
     }
 
     pub async fn invoke(&self, call: ToolCall) -> Result<Value, String> {
@@ -638,8 +655,9 @@ impl ToolRegistry {
                 let path = self
                     .allowed_path_for_tool(PathBuf::from(&input.path), false)
                     .await?;
-                self.gate
-                    .require_for_epoch(
+                let admitted = self
+                    .gate
+                    .require_policy_for_epoch(
                         epoch,
                         "filesystem__read_file",
                         &format!(
@@ -654,6 +672,7 @@ impl ToolRegistry {
                 let text = self
                     .read_approved_file(
                         epoch,
+                        admitted,
                         path.clone(),
                         crate::tools::pinned_read::read_scoped_file,
                     )
@@ -671,8 +690,9 @@ impl ToolRegistry {
                 let directory = self
                     .allowed_path_for_tool(PathBuf::from(&input.cwd), true)
                     .await?;
-                self.gate
-                    .require_for_epoch(
+                let admitted = self
+                    .gate
+                    .require_policy_for_epoch(
                         epoch,
                         "bash__run",
                         &format!(
@@ -684,13 +704,8 @@ impl ToolRegistry {
                     .await?;
                 self.reauthorize_after_approval("bash__run", &directory)
                     .await?;
-                let _dispatch = self.gate.try_dispatch_for_epoch(epoch)?;
-                self.ensure_no_pending_clear()?;
-                self.gate.ensure_epoch(epoch)?;
-                if self.gate.policy("bash__run") == Policy::Disable {
-                    return Err("Tool disabled by policy".into());
-                }
-                run_approved_shell(input.command, directory).await
+                self.dispatch_approved_shell(epoch, admitted, input.command, directory)
+                    .await
             }
             _ => Err("Unknown tool".into()),
         }
@@ -1529,7 +1544,7 @@ mod tests {
             let file = file.clone();
             async move {
                 registry
-                    .read_approved_file(epoch, file, move |fd, relative| {
+                    .read_approved_file(epoch, Policy::Auto, file, move |fd, relative| {
                         entered_tx.send(()).unwrap();
                         release_rx
                             .recv_timeout(Duration::from_secs(5))
@@ -1577,18 +1592,93 @@ mod tests {
         assert!(registry.root_admission.try_write().is_ok());
         assert_eq!(
             registry
-                .read_approved_file(epoch, file.clone(), |_, _| panic!("stale read"))
+                .read_approved_file(epoch, Policy::Auto, file.clone(), |_, _| {
+                    panic!("stale read")
+                })
                 .await
                 .unwrap_err(),
             "Approval context changed"
         );
         assert_eq!(
             registry
-                .read_approved_file(fresh, file, crate::tools::pinned_read::read_scoped_file)
+                .read_approved_file(
+                    fresh,
+                    Policy::Auto,
+                    file,
+                    crate::tools::pinned_read::read_scoped_file,
+                )
                 .await
                 .unwrap(),
             "private"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn strengthened_builtin_policy_rejects_old_auto_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("canary.txt");
+        let marker = root.path().join("shell-marker");
+        std::fs::write(&file, "private").unwrap();
+        let file = file.canonicalize().unwrap();
+        let gate = ApprovalGate::new(HashMap::from([
+            ("filesystem__read_file".into(), Policy::Auto),
+            ("bash__run".into(), Policy::Auto),
+        ]));
+        let registry = ToolRegistry::new(
+            ToolRegistry::canonical_roots(&[root.path().to_string_lossy().into_owned()]).unwrap(),
+            gate.clone(),
+        );
+        let epoch = gate.current_epoch().unwrap();
+        let read_policy = gate
+            .require_policy_for_epoch(epoch, "filesystem__read_file", "fixture")
+            .await
+            .unwrap();
+        let shell_policy = gate
+            .require_policy_for_epoch(epoch, "bash__run", "fixture")
+            .await
+            .unwrap();
+        gate.set_policy("filesystem__read_file", Policy::Ask);
+        gate.set_policy("bash__run", Policy::Ask);
+        assert_eq!(
+            registry
+                .read_approved_file(epoch, read_policy, file.clone(), |_, _| {
+                    panic!("old Auto must not read")
+                })
+                .await
+                .unwrap_err(),
+            "Tool now requires approval"
+        );
+        assert_eq!(
+            registry
+                .dispatch_approved_shell(
+                    epoch,
+                    shell_policy,
+                    "touch shell-marker".into(),
+                    root.path().to_path_buf(),
+                )
+                .await
+                .unwrap_err(),
+            "Tool now requires approval"
+        );
+        assert!(!marker.exists());
+
+        // A fresh explicit approval is sufficient under current Ask.
+        let mut listener = gate.subscribe();
+        let read = registry.invoke(ToolCall {
+            name: "filesystem__read_file".into(),
+            arguments: json!({"path":file}),
+        });
+        tokio::pin!(read);
+        let event = tokio::select! {
+            event = listener.recv() => event.unwrap(),
+            _ = &mut read => panic!("read skipped Ask"),
+        };
+        assert!(
+            gate.resolve(uuid::Uuid::parse_str(&event.id).unwrap(), true)
+                .await
+        );
+        assert_eq!(read.await.unwrap()["content"], "private");
     }
 
     #[cfg(unix)]
