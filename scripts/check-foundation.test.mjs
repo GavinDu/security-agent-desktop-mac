@@ -188,7 +188,7 @@ test('file read tool validates opened leaf FD and bounded bytes in anchored trav
   assert.match(registry, /spawn_blocking\(move \|\| \{/);
   const invoke = registry.slice(registry.indexOf('pub async fn invoke('), registry.indexOf('fn parse_object_arguments'));
   const worker = registry.slice(registry.indexOf('async fn read_approved_file('), registry.indexOf('pub async fn invoke('));
-  assert.match(invoke, /\.read_approved_file\(\s*epoch,\s*path\.clone\(\),\s*crate::tools::pinned_read::read_scoped_file,/);
+  assert.match(invoke, /\.read_approved_file\(\s*epoch,\s*admitted,\s*path\.clone\(\),\s*crate::tools::pinned_read::read_scoped_file,/);
   assert.match(worker, /Self::scoped_read_with_lease\(&roots, &path, read\)/);
   assert.match(source, /fn preserves_leaf_type_nlink_utf8_and_64k_limit/);
   assert.match(source, /fn rejects_absolute_parent_and_symlinked_intermediate_components/);
