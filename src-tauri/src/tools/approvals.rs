@@ -361,7 +361,11 @@ impl ApprovalGate {
 
     /// Point-in-time dispatch check, not a lock over effects. A previous
     /// Auto decision cannot satisfy a newly required interactive approval.
-    pub(crate) fn ensure_dispatch_policy(&self, tool: &str, admitted: Policy) -> Result<(), String> {
+    pub(crate) fn ensure_dispatch_policy(
+        &self,
+        tool: &str,
+        admitted: Policy,
+    ) -> Result<(), String> {
         match (admitted, self.policy(tool)) {
             (_, Policy::Disable) | (Policy::Disable, _) => Err("Tool disabled by policy".into()),
             (Policy::Auto, Policy::Ask) => Err("Tool now requires approval".into()),
