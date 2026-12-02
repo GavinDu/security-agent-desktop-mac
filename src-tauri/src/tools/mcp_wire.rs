@@ -288,10 +288,7 @@ pub(crate) fn decode_unique(bytes: &[u8]) -> Result<Value, WireError> {
 
 /// Text-only inference has its own existing response byte ceiling.
 /// All callers share the same unique-key, depth and node validation.
-pub(crate) fn decode_unique_with_limit(
-    bytes: &[u8],
-    max_bytes: usize,
-) -> Result<Value, WireError> {
+pub(crate) fn decode_unique_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Value, WireError> {
     if bytes.len() > max_bytes {
         return Err(WireError::Oversize);
     }
