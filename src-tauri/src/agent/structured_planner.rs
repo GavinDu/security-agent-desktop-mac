@@ -20,6 +20,7 @@ pub(crate) struct StructuredPlanner<'a> {
     catalog: &'a McpCatalog,
     calls: Vec<ProviderCall>,
     scope: Option<(String, BTreeSet<String>)>,
+    submitted_texts: Vec<String>,
     ended: bool,
 }
 
@@ -30,6 +31,7 @@ impl<'a> StructuredPlanner<'a> {
             catalog,
             calls: Vec::new(),
             scope: None,
+            submitted_texts: Vec::new(),
             ended: false,
         }
     }
@@ -51,6 +53,17 @@ impl Planner for StructuredPlanner<'_> {
             .scope
             .as_ref()
             .is_some_and(|(original, names)| original != prompt || names != allowed_names)
+        {
+            self.ended = true;
+            return Err(());
+        }
+        // Previously submitted tool output must not be replaced on replay.
+        if observations.len() < self.submitted_texts.len()
+            || self
+                .submitted_texts
+                .iter()
+                .zip(observations)
+                .any(|(text, observation)| text != &observation.text)
         {
             self.ended = true;
             return Err(());
@@ -83,7 +96,6 @@ impl Planner for StructuredPlanner<'_> {
 
         // The caller supplies only observations accepted by the loop's
         // independent release check. Never append an undisclosed result.
-        let mut messages = vec![json!({"role":"user","content":prompt})];
         for (call, observation) in self.calls.iter().zip(observations) {
             if call.id != observation.id
                 || call.name != observation.name
@@ -92,6 +104,16 @@ impl Planner for StructuredPlanner<'_> {
             {
                 return Err(());
             }
+        }
+        // All observations are bounded and matched before extending history.
+        self.submitted_texts.extend(
+            observations[self.submitted_texts.len()..]
+                .iter()
+                .map(|observation| observation.text.clone()),
+        );
+
+        let mut messages = vec![json!({"role":"user","content":prompt})];
+        for (call, observation) in self.calls.iter().zip(observations) {
             messages.push(json!({
                 "role":"assistant", "content":null,
                 "tool_calls":[{
@@ -338,6 +360,92 @@ mod tests {
                 .await
                 .is_err());
             assert_eq!(requests.load(Ordering::SeqCst), 1);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_preserves_submitted_observation_text() {
+        for tamper in [false, true] {
+            let catalog = catalog();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let seen = requests.clone();
+            let router = Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(payload): Json<Value>| {
+                    let seen = seen.clone();
+                    async move {
+                        match seen.fetch_add(1, Ordering::SeqCst) {
+                            0 => Json(reply(r#"{"query":"x"}"#)),
+                            1 => {
+                                assert_eq!(payload["messages"][2]["content"], "first");
+                                let mut next = reply(r#"{"query":"y"}"#);
+                                next["choices"][0]["message"]["tool_calls"][0]["id"] =
+                                    json!("call2");
+                                Json(next)
+                            }
+                            2 => {
+                                assert_eq!(payload["messages"][2]["content"], "first");
+                                assert_eq!(payload["messages"][4]["content"], "second");
+                                Json(json!({"choices":[{"finish_reason":"stop","message":{
+                                    "role":"assistant","content":"done"
+                                }}]}))
+                            }
+                            _ => panic!("unexpected replay"),
+                        }
+                    }
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+                panic!("IPv4 fixture");
+            };
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+            let provider = LocalModelProvider::for_test(address);
+            let mut planner = StructuredPlanner::new(&provider, &catalog);
+            let names = BTreeSet::from(["fixture__read".into()]);
+            let ModelStep::Call(first) = planner.next("question", &names, &[]).await.unwrap()
+            else {
+                panic!("expected first call");
+            };
+            let mut observations = vec![Observation {
+                id: first.id,
+                name: first.name,
+                text: "first".into(),
+            }];
+            let ModelStep::Call(second) = planner
+                .next("question", &names, &observations)
+                .await
+                .unwrap()
+            else {
+                panic!("expected second call");
+            };
+            observations.push(Observation {
+                id: second.id,
+                name: second.name,
+                text: "second".into(),
+            });
+            if tamper {
+                observations[0].text = "replacement".into();
+                assert!(planner
+                    .next("question", &names, &observations)
+                    .await
+                    .is_err());
+                observations[0].text = "first".into();
+                assert!(planner
+                    .next("question", &names, &observations)
+                    .await
+                    .is_err());
+                assert_eq!(requests.load(Ordering::SeqCst), 2);
+            } else {
+                assert!(matches!(
+                    planner.next("question", &names, &observations).await,
+                    Ok(ModelStep::Answer(text)) if text == "done"
+                ));
+                assert_eq!(requests.load(Ordering::SeqCst), 3);
+            }
             server.abort();
         }
     }
