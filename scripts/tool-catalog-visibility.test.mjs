@@ -23,8 +23,8 @@ test('catalog is not treated as authorization; Disabled still gates invoke (#150
   assert.match(server, /fn shared_http_catalog_tracks_live_disabled_policy_without_restart\(\)/);
   const invoke = registry.slice(registry.indexOf('pub async fn invoke('), registry.indexOf('fn parse_object_arguments'));
   assert.match(invoke, /let epoch = self\.gate\.current_epoch\(\)\?;/);
-  assert.match(invoke, /self\.gate\s*\.require_policy_for_epoch\(\s*epoch,\s*"filesystem__read_file"/);
-  assert.match(invoke, /self\.gate\s*\.require_policy_for_epoch\(\s*epoch,\s*"bash__run"/);
+  assert.match(invoke, /self\s*\.gate\s*\.require_policy_for_epoch\(\s*epoch,\s*"filesystem__read_file"/);
+  assert.match(invoke, /self\s*\.gate\s*\.require_policy_for_epoch\(\s*epoch,\s*"bash__run"/);
   const shell = registry.slice(registry.indexOf('async fn dispatch_approved_shell('), registry.indexOf('pub async fn invoke('));
   assert.match(shell, /self\.gate\.try_dispatch_for_epoch\(epoch\)\?/);
   assert.match(shell, /ensure_dispatch_policy\("bash__run", admitted\)\?/);

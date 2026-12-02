@@ -1679,6 +1679,22 @@ mod tests {
                 .await
         );
         assert_eq!(read.await.unwrap()["content"], "private");
+
+        let shell = registry.invoke(ToolCall {
+            name: "bash__run".into(),
+            arguments: json!({"command":"touch shell-marker","cwd":root.path()}),
+        });
+        tokio::pin!(shell);
+        let event = tokio::select! {
+            event = listener.recv() => event.unwrap(),
+            _ = &mut shell => panic!("shell skipped Ask"),
+        };
+        assert!(
+            gate.resolve(uuid::Uuid::parse_str(&event.id).unwrap(), true)
+                .await
+        );
+        shell.await.unwrap();
+        assert!(marker.exists());
     }
 
     #[cfg(unix)]
