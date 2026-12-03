@@ -97,6 +97,24 @@ pub struct AgentState {
     listener_error: RwLock<Option<String>>,
 }
 
+/// Narrow proof that the exact legacy approval dispatch authority has
+/// retired. Not a proof of root mutation, transport or OS process cleanup.
+/// Weak identity avoids retaining the old state's credentials and settings.
+#[allow(dead_code)]
+pub(crate) struct LegacyDispatchDrain {
+    state: std::sync::Weak<AgentState>,
+}
+
+#[allow(dead_code)]
+impl LegacyDispatchDrain {
+    pub(crate) fn ensure_for(&self, state: &Arc<AgentState>) -> Result<(), String> {
+        if !self.state.ptr_eq(&Arc::downgrade(state)) {
+            return Err("Legacy dispatch retirement identity changed".into());
+        }
+        Ok(())
+    }
+}
+
 impl AgentState {
     pub fn new(
         token: String,
@@ -151,6 +169,26 @@ impl AgentState {
     pub(crate) fn begin_shutdown(&self) {
         self.registry.begin_shutdown();
         let _ = self.gate.cancel_pending_for_shutdown();
+    }
+
+    /// Trusted Rust-only prerequisite for a future account transition.
+    /// Terminal intent commits synchronously even if the returned future is
+    /// never polled. A canceled waiter may retry, but cannot reopen authority.
+    /// Do not call from the native event thread to await unbounded I/O.
+    #[allow(dead_code)]
+    pub(crate) fn retire_approval_dispatch(
+        self: &Arc<Self>,
+    ) -> impl std::future::Future<Output = Result<LegacyDispatchDrain, String>> {
+        self.registry.begin_shutdown();
+        let closed = self.gate.cancel_pending_for_shutdown();
+        let state = Arc::clone(self);
+        async move {
+            closed?;
+            state.gate.retire_after_dispatch().await?;
+            Ok(LegacyDispatchDrain {
+                state: Arc::downgrade(&state),
+            })
+        }
     }
 
     pub(crate) fn ensure_running(&self) -> Result<(), String> {
@@ -226,6 +264,76 @@ pub fn bind_address() -> Result<SocketAddr, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn legacy_dispatch_retirement_is_terminal_and_receipt_is_incarnation_bound() {
+        let old = AgentState::new(
+            "old-test-token".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let next = AgentState::new(
+            "new-test-token".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let epoch = old.gate.current_epoch().unwrap();
+        let admitted = old.gate.try_owned_dispatch_for_epoch(epoch).unwrap();
+        let mut events = old.gate.subscribe();
+        let ask = old
+            .gate
+            .require_explicit_ask_for_epoch(epoch, "bash__run", "fixture");
+        tokio::pin!(ask);
+        let event = tokio::select! {
+            event = events.recv() => event.unwrap(),
+            _ = &mut ask => panic!("Ask unexpectedly completed"),
+        };
+        let id = Uuid::parse_str(&event.id).unwrap();
+
+        // Merely constructing and dropping the wait commits retirement.
+        drop(old.retire_approval_dispatch());
+        assert!(old.ensure_running().is_err());
+        assert!(old.registry.ensure_running().is_err());
+        assert!(old.gate.try_owned_dispatch_for_epoch(epoch).is_err());
+        assert!(!old.gate.resolve(id, true).await);
+        assert_eq!(ask.await.unwrap_err(), "Approval channel was closed");
+
+        // Cancellation of an actually queued drain also remains terminal.
+        let mut waiting = Box::pin(old.retire_approval_dispatch());
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(waiting.as_mut(), cx).is_pending())
+            })
+            .await
+        );
+        drop(waiting);
+        assert!(old.ensure_running().is_err());
+
+        let mut retry = Box::pin(old.retire_approval_dispatch());
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(retry.as_mut(), cx).is_pending())
+            })
+            .await
+        );
+        drop(admitted);
+        let receipt = tokio::time::timeout(std::time::Duration::from_secs(2), retry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(receipt.ensure_for(&Arc::clone(&old)).is_ok());
+        assert_eq!(
+            receipt.ensure_for(&next).unwrap_err(),
+            "Legacy dispatch retirement identity changed"
+        );
+        assert!(old.ensure_running().is_err());
+        assert!(next.ensure_running().is_ok());
+        let fresh = next.gate.current_epoch().unwrap();
+        assert!(next.gate.try_owned_dispatch_for_epoch(fresh).is_ok());
+        assert!(!next.gate.resolve(id, true).await);
+    }
+
     #[test]
     fn root_revision_is_unique_per_incarnation_and_explicitly_fails_on_wrap() {
         let left = RootGrantRevision::new();
