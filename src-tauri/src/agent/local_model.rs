@@ -212,8 +212,28 @@ struct Message {
 }
 
 fn parse_completion(bytes: &[u8]) -> Result<Completion, ModelError> {
+    // Serde structs can also accept positional sequences. Explicitly
+    // require the OpenAI-compatible object envelopes before typed decoding.
+    // Duplicate keys (even in ignored metadata) must never be ambiguous.
+    let value = crate::tools::mcp_wire::decode_unique_with_limit(bytes, MAX_RESPONSE_BYTES)
+        .map_err(|_| ModelError::InvalidResponse)?;
+    let choices = value
+        .as_object()
+        .and_then(|root| root.get("choices"))
+        .and_then(Value::as_array)
+        .ok_or(ModelError::InvalidResponse)?;
+    let [choice] = choices.as_slice() else {
+        return Err(ModelError::InvalidResponse);
+    };
+    if !choice
+        .as_object()
+        .and_then(|choice| choice.get("message"))
+        .is_some_and(Value::is_object)
+    {
+        return Err(ModelError::InvalidResponse);
+    }
     let response: ProviderResponse =
-        serde_json::from_slice(bytes).map_err(|_| ModelError::InvalidResponse)?;
+        serde_json::from_value(value).map_err(|_| ModelError::InvalidResponse)?;
     let [choice] = response.choices.as_slice() else {
         return Err(ModelError::InvalidResponse);
     };
@@ -379,6 +399,71 @@ mod tests {
             Err(ModelError::Unavailable)
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn text_completion_requires_unique_bounded_object_envelopes() {
+        let good = json!({
+            "id":"fixture",
+            "choices":[{
+                "message":{"role":"assistant","content":"answer","tool_calls":[],"function_call":null},
+                "finish_reason":"stop"
+            }]
+        });
+        let mut large = good.clone();
+        large["metadata"] = json!("x".repeat(70 * 1024));
+        let mut deep = good.clone();
+        let mut nested = json!(null);
+        for _ in 0..30 {
+            nested = json!([nested]);
+        }
+        deep["metadata"] = nested;
+        let mut wide = good.clone();
+        wide["metadata"] = json!(vec![0; 4096]);
+        let cases = [
+            (good.to_string(), true),
+            (large.to_string(), true),
+            (
+                r#"[[[["assistant","answer",null,null],"stop"]]]"#.into(),
+                false,
+            ),
+            (
+                r#"{"choices":[[{"role":"assistant","content":"answer"},"stop"]]}"#.into(),
+                false,
+            ),
+            (
+                r#"{"choices":[{"message":["assistant","answer",null,null],"finish_reason":"stop"}]}"#.into(),
+                false,
+            ),
+            (
+                r#"{"choices":[{"message":{"role":"assistant","content":"answer","cont\u0065nt":"changed"},"finish_reason":"stop"}]}"#.into(),
+                false,
+            ),
+            (
+                r#"{"choices":[{"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}],"metadata":{"x":1,"x":2}}"#.into(),
+                false,
+            ),
+            (format!("{good} null"), false),
+            (deep.to_string(), false),
+            (wide.to_string(), false),
+        ];
+        for (body, valid) in cases {
+            let router = Router::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let body = body.clone();
+                    async move { body }
+                }),
+            );
+            let (provider, task) = fixture(router).await;
+            let result = provider.complete("hello").await;
+            if valid {
+                assert_eq!(result.unwrap().message, "answer");
+            } else {
+                assert_eq!(result, Err(ModelError::InvalidResponse));
+            }
+            task.abort();
+        }
     }
 
     #[test]
