@@ -805,6 +805,21 @@ async fn receive<T>(rx: oneshot::Receiver<Result<T, String>>) -> Result<T, Strin
     rx.await.map_err(|_| "Workspace worker unavailable")?
 }
 
+// Close before inspecting a timed-out acknowledgment. A sender that won
+// the race before close is accepted; later sends cannot publish authority.
+async fn await_activation_ack(
+    mut accepted: oneshot::Receiver<()>,
+    deadline: std::time::Duration,
+) -> bool {
+    match tokio::time::timeout(deadline, &mut accepted).await {
+        Ok(result) => result.is_ok(),
+        Err(_) => {
+            accepted.close();
+            accepted.try_recv().is_ok()
+        }
+    }
+}
+
 async fn publish_activation<S: Store>(
     host: &mut WorkspaceRuntime<S>,
     active: &mut Option<ActiveSession>,
@@ -828,7 +843,7 @@ async fn publish_activation<S: Store>(
             return;
         }
     };
-    let (ack, mut accepted) = oneshot::channel();
+    let (ack, accepted) = oneshot::channel();
     let offer = ActivationOffer {
         signal: next.clone(),
         control: Arc::clone(signal),
@@ -837,17 +852,8 @@ async fn publish_activation<S: Store>(
     };
     let _ = reply.send(Ok(offer));
 
-    // Only a consumed offer may publish authority. On timeout close the
-    // receiver first, then honor any ack that won the race before close.
-    let committed =
-        match tokio::time::timeout(std::time::Duration::from_secs(5), &mut accepted).await {
-            Ok(result) => result.is_ok(),
-            Err(_) => {
-                accepted.close();
-                accepted.try_recv().is_ok()
-            }
-        };
-    if !committed {
+    // Only a consumed offer may publish authority.
+    if !await_activation_ack(accepted, std::time::Duration::from_secs(5)).await {
         let _ = next.request_retirement();
         if host.retire(&next.session).await.is_ok() {
             *active = None;
@@ -1079,6 +1085,41 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text
 IFS= read -r line
 "#;
     #[tokio::test]
+    async fn activation_ack_deadline_denies_late_send_and_preserves_ready_ack() {
+        let (ack, accepted) = oneshot::channel();
+        ack.send(()).unwrap();
+        assert!(await_activation_ack(accepted, Duration::ZERO).await);
+        let (ack, accepted) = oneshot::channel();
+        assert!(!await_activation_ack(accepted, Duration::ZERO).await);
+        assert!(ack.send(()).is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_unaccepted_activation_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let account = worker.enroll().await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        worker.submit(Command::Activate(account, tx)).unwrap();
+        let offer = tokio::time::timeout(Duration::from_secs(2), receive(rx))
+            .await
+            .unwrap()
+            .unwrap();
+        let old = offer.signal.clone();
+        assert!(worker.current_signal().unwrap().is_none());
+        close_current(&worker.signal).unwrap();
+        assert_eq!(
+            offer.accept(&worker.client).err().unwrap(),
+            "Workspace activation unavailable"
+        );
+        assert!(old.gate().ensure_running().is_err());
+        assert!(worker.current_signal().is_err());
+        worker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn abandoned_activation_offer_is_invisible_and_retired_before_next_activation() {
         let dir = tempfile::tempdir().unwrap();
         let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
@@ -1113,7 +1154,10 @@ IFS= read -r line
         let mut other = WorkspaceWorker::start(other_dir.path().to_owned(), Fixture::default())
             .await
             .unwrap();
-        assert!(offer.accept(&other.client).is_err());
+        assert_eq!(
+            offer.accept(&other.client).err().unwrap(),
+            "Workspace activation authority changed"
+        );
         assert!(rejected.gate().ensure_running().is_err());
         assert!(other.current_signal().unwrap().is_none());
         let next = worker.activate(a).await.unwrap();
