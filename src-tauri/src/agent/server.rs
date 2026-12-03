@@ -473,10 +473,7 @@ impl http_body::Body for FencedModelBody {
     }
 }
 
-fn model_success(
-    completion: impl serde::Serialize,
-    delivery: ModelDelivery,
-) -> Response {
+fn model_success(completion: impl serde::Serialize, delivery: ModelDelivery) -> Response {
     let data = match serde_json::to_vec(&completion) {
         Ok(bytes) => Bytes::from(bytes),
         Err(_) => return retired_response(),
@@ -580,7 +577,8 @@ async fn chat(
         };
         return match state.registry.invoke(call).await {
             Ok(output) => {
-                let value = json!({"message":request.message,"tool_name":name,"tool_result":output});
+                let value =
+                    json!({"message":request.message,"tool_name":name,"tool_result":output});
                 match shell_delivery {
                     Some(shell) => model_success(value, shell),
                     None => tool_success(value, delivery),
