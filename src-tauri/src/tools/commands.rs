@@ -1411,6 +1411,77 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn legacy_settings_drain_waits_for_detached_accepted_root_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AgentState::new(
+            "legacy-settings-drain-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings {
+                allowed_roots: vec![root.path().to_string_lossy().into_owned()],
+                ..AgentSettings::default()
+            },
+        )
+        .unwrap();
+        let before = state.root_mutations.lock().await.token();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker_state = Arc::clone(&state);
+        let caller = tokio::spawn(async move {
+            commit_serialized_roots(
+                &worker_state,
+                Vec::new(),
+                None,
+                |roots| ToolRegistry::canonical_roots(&roots),
+                move |staged| {
+                    assert!(staged.allowed_roots.is_empty());
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| "Fixture commit expired".to_owned())?;
+                    Ok(())
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+
+        let mut drain = Box::pin(state.retire_settings_writes());
+        assert!(state.ensure_running().is_err());
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(drain.as_mut(), cx).is_pending())
+            })
+            .await
+        );
+        assert_eq!(
+            commit_serialized_roots(
+                &state,
+                Vec::new(),
+                None,
+                |_| panic!("retired state must not validate"),
+                |_| panic!("retired state must not persist"),
+            )
+            .await
+            .unwrap_err(),
+            "Directory permission service is shutting down"
+        );
+        release_tx.send(()).unwrap();
+        let receipt = tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(receipt.ensure_for(&state).is_ok());
+        assert_ne!(state.root_mutations.lock().await.token(), before);
+        assert!(state.settings.lock().await.allowed_roots.is_empty());
+        assert!(state.ensure_running().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn accepted_root_commit_ack_timeout_is_unknown_until_worker_finishes() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().to_string_lossy().into_owned();
