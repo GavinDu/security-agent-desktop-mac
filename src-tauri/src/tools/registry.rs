@@ -145,6 +145,36 @@ impl Drop for ShellProcessOwner {
     }
 }
 
+// Private authority is minted from the original registry admission, not from
+// tool arguments. The owned lease remains with the lifecycle worker.
+struct ShellLaunchAuthority {
+    gate: Arc<ApprovalGate>,
+    epoch: crate::tools::approvals::ApprovalEpoch,
+    admitted: Policy,
+}
+
+struct ApprovedShell {
+    dispatch: OwnedRwLockReadGuard<()>,
+    authority: ShellLaunchAuthority,
+}
+
+#[cfg(unix)]
+impl ShellLaunchAuthority {
+    fn ensure_before_launch(&self, cancel_rx: &mut oneshot::Receiver<()>) -> Result<(), String> {
+        self.gate.ensure_epoch(self.epoch)?;
+        self.gate.ensure_dispatch_policy("bash__run", self.admitted)?;
+        // Empty is the only live, uncanceled state. Both a sent signal and
+        // a dropped sender deny launch. This is a point-in-time check.
+        if !matches!(
+            cancel_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ) {
+            return Err("Command cancelled before launch".into());
+        }
+        Ok(())
+    }
+}
+
 // The HTTP caller owns the cancellation sender, not the child. Aborting its
 // request immediately closes the sender and wakes this independent bounded
 // worker, which owns the child/group through cleanup and wait/reap.
@@ -152,10 +182,11 @@ impl Drop for ShellProcessOwner {
 async fn run_approved_shell(
     command: String,
     directory: PathBuf,
-    dispatch: OwnedRwLockReadGuard<()>,
+    approval: ApprovedShell,
 ) -> Result<Value, String> {
+    let ApprovedShell { dispatch, authority } = approval;
     run_shell_worker(dispatch, move |cancel_rx| {
-        run_shell_owned(command, directory, cancel_rx)
+        run_shell_owned(command, directory, cancel_rx, authority)
     })
     .await
 }
@@ -197,8 +228,16 @@ async fn run_shell_owned(
     command: String,
     directory: PathBuf,
     cancel_rx: oneshot::Receiver<()>,
+    authority: ShellLaunchAuthority,
 ) -> Result<Value, String> {
-    run_shell_owned_with_deadline(command, directory, cancel_rx, Duration::from_secs(15)).await
+    run_shell_owned_with_deadline(
+        command,
+        directory,
+        cancel_rx,
+        &authority,
+        Duration::from_secs(15),
+    )
+    .await
 }
 
 // Tests inject a short deadline; production always uses the full 15 seconds.
@@ -207,6 +246,7 @@ async fn run_shell_owned_with_deadline(
     command: String,
     directory: PathBuf,
     mut cancel_rx: oneshot::Receiver<()>,
+    authority: &ShellLaunchAuthority,
     deadline: Duration,
 ) -> Result<Value, String> {
     let mut process = Command::new("/bin/sh");
@@ -222,6 +262,8 @@ async fn run_shell_owned_with_deadline(
         .kill_on_drop(true)
         // Use Tokio's supported Unix API, not unsafe fork/pre_exec in Tauri.
         .process_group(0);
+    // No await or external work between final admission and kernel spawn.
+    authority.ensure_before_launch(&mut cancel_rx)?;
     let child = process
         .spawn()
         .map_err(|_| "Cannot launch approved command")?;
@@ -277,7 +319,7 @@ async fn run_shell_owned_with_deadline(
 async fn run_approved_shell(
     _command: String,
     _directory: PathBuf,
-    _dispatch: OwnedRwLockReadGuard<()>,
+    _approval: ApprovedShell,
 ) -> Result<Value, String> {
     Err("Approved shell execution requires Unix process-group isolation".into())
 }
@@ -664,7 +706,15 @@ impl ToolRegistry {
         self.ensure_no_pending_clear()?;
         self.gate.ensure_epoch(epoch)?;
         self.gate.ensure_dispatch_policy("bash__run", admitted)?;
-        let result = run_approved_shell(command, directory, dispatch).await?;
+        let approval = ApprovedShell {
+            dispatch,
+            authority: ShellLaunchAuthority {
+                gate: self.gate.clone(),
+                epoch,
+                admitted,
+            },
+        };
+        let result = run_approved_shell(command, directory, approval).await?;
         self.gate.ensure_epoch(epoch)?;
         Ok(result)
     }
@@ -1922,10 +1972,77 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn test_shell_dispatch() -> OwnedRwLockReadGuard<()> {
-        let gate = ApprovalGate::new(HashMap::new());
-        gate.try_owned_dispatch_for_epoch(gate.current_epoch().unwrap())
-            .unwrap()
+    fn test_shell_dispatch() -> ApprovedShell {
+        let gate = ApprovalGate::new(HashMap::from([("bash__run".into(), Policy::Auto)]));
+        let epoch = gate.current_epoch().unwrap();
+        ApprovedShell {
+            dispatch: gate.try_owned_dispatch_for_epoch(epoch).unwrap(),
+            authority: ShellLaunchAuthority {
+                gate,
+                epoch,
+                admitted: Policy::Auto,
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_worker_rejects_cancellation_retirement_and_strengthening_before_launch() {
+        for scenario in ["cancel", "retire", "strengthen", "valid"] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("launched");
+            let ApprovedShell { dispatch, authority } = test_shell_dispatch();
+            let gate = authority.gate.clone();
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let (done_tx, done_rx) = oneshot::channel();
+            let directory = dir.path().to_path_buf();
+            let caller = tokio::spawn(run_shell_worker(dispatch, move |cancel_rx| async move {
+                entered_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                let result = run_shell_owned(
+                    "touch launched".into(),
+                    directory,
+                    cancel_rx,
+                    authority,
+                )
+                .await;
+                done_tx.send(result.clone()).unwrap();
+                result
+            }));
+            tokio::time::timeout(Duration::from_secs(2), entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            let caller = if scenario == "cancel" {
+                caller.abort();
+                assert!(caller.await.unwrap_err().is_cancelled());
+                None
+            } else {
+                if scenario == "retire" {
+                    gate.cancel_pending_for_shutdown().unwrap();
+                } else if scenario == "strengthen" {
+                    gate.set_policy("bash__run", Policy::Ask);
+                }
+                Some(caller)
+            };
+            release_tx.send(()).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(3), done_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(caller) = caller {
+                assert_eq!(caller.await.unwrap(), result);
+            }
+            match scenario {
+                "cancel" => assert_eq!(result.unwrap_err(), "Command cancelled before launch"),
+                "retire" => assert!(result.is_err()),
+                "strengthen" => assert_eq!(result.unwrap_err(), "Tool now requires approval"),
+                "valid" => assert_eq!(result.unwrap()["exit_code"], 0),
+                _ => unreachable!(),
+            }
+            assert_eq!(marker.exists(), scenario == "valid");
+        }
     }
 
     #[cfg(unix)]
@@ -2042,12 +2159,14 @@ mod tests {
     async fn shell_timeout_terminates_infinite_streams_without_unbounded_capture() {
         let dir = tempfile::tempdir().unwrap();
         let (_cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let approval = test_shell_dispatch();
         let result = tokio::time::timeout(
             Duration::from_secs(4),
             run_shell_owned_with_deadline(
                 "while :; do printf x; printf y >&2; done".into(),
                 dir.path().to_path_buf(),
                 cancel_rx,
+                &approval.authority,
                 Duration::from_millis(200),
             ),
         )
