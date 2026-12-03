@@ -115,6 +115,20 @@ impl LegacyDispatchDrain {
     }
 }
 
+/// Proof of approval-dispatch and accepted legacy settings-write drain.
+/// This does not certify native document or transport retirement.
+#[allow(dead_code)]
+pub(crate) struct LegacySettingsDrain {
+    dispatch: LegacyDispatchDrain,
+}
+
+#[allow(dead_code)]
+impl LegacySettingsDrain {
+    pub(crate) fn ensure_for(&self, state: &Arc<AgentState>) -> Result<(), String> {
+        self.dispatch.ensure_for(state)
+    }
+}
+
 impl AgentState {
     pub fn new(
         token: String,
@@ -188,6 +202,26 @@ impl AgentState {
             Ok(LegacyDispatchDrain {
                 state: Arc::downgrade(&state),
             })
+        }
+    }
+
+    /// Trusted-only, staged account transition prerequisite. The terminal
+    /// latch commits before polling. Never hold the dispatch writer while
+    /// awaiting root mutations or settings; accepted writers may finish.
+    #[allow(dead_code)]
+    pub(crate) fn retire_settings_writes(
+        self: &Arc<Self>,
+    ) -> impl std::future::Future<Output = Result<LegacySettingsDrain, String>> {
+        let drain = self.retire_approval_dispatch();
+        async move {
+            let dispatch = drain.await?;
+            // Match native root commit/readback lock order. Policy writes
+            // take only settings and recheck terminal state inside that lock.
+            let revision = self.root_mutations.lock().await;
+            let settings = self.settings.lock().await;
+            drop(settings);
+            drop(revision);
+            Ok(LegacySettingsDrain { dispatch })
         }
     }
 
@@ -332,6 +366,51 @@ mod tests {
         let fresh = next.gate.current_epoch().unwrap();
         assert!(next.gate.try_owned_dispatch_for_epoch(fresh).is_ok());
         assert!(!next.gate.resolve(id, true).await);
+    }
+
+    #[tokio::test]
+    async fn legacy_settings_drain_waits_for_settings_lock_and_survives_canceled_wait() {
+        let state = AgentState::new(
+            "settings-drain-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let held = state.settings.lock().await;
+        let mut waiting = Box::pin(state.retire_settings_writes());
+        assert!(state.ensure_running().is_err());
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(waiting.as_mut(), cx).is_pending())
+            })
+            .await
+        );
+        assert!(state.root_mutations.try_lock().is_err());
+        drop(waiting);
+        assert!(state.root_mutations.try_lock().is_ok());
+        assert!(state.ensure_running().is_err());
+        let mut retry = Box::pin(state.retire_settings_writes());
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(retry.as_mut(), cx).is_pending())
+            })
+            .await
+        );
+        drop(held);
+        let receipt = tokio::time::timeout(std::time::Duration::from_secs(2), retry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(receipt.ensure_for(&state).is_ok());
+        let other = AgentState::new(
+            "other-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        assert!(receipt.ensure_for(&other).is_err());
+        assert!(state.ensure_running().is_err());
+        assert!(other.ensure_running().is_ok());
     }
 
     #[test]
