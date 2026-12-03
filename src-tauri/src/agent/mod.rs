@@ -303,9 +303,7 @@ mod tests {
         let mut waiting = Box::pin(old.retire_approval_dispatch());
         assert!(
             std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(
-                    std::future::Future::poll(waiting.as_mut(), cx).is_pending(),
-                )
+                std::task::Poll::Ready(std::future::Future::poll(waiting.as_mut(), cx).is_pending())
             })
             .await
         );
@@ -315,9 +313,7 @@ mod tests {
         let mut retry = Box::pin(old.retire_approval_dispatch());
         assert!(
             std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(
-                    std::future::Future::poll(retry.as_mut(), cx).is_pending(),
-                )
+                std::task::Poll::Ready(std::future::Future::poll(retry.as_mut(), cx).is_pending())
             })
             .await
         );
