@@ -839,18 +839,14 @@ async fn publish_activation<S: Store>(
 
     // Only a consumed offer may publish authority. On timeout close the
     // receiver first, then honor any ack that won the race before close.
-    let committed = match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        &mut accepted,
-    )
-    .await
-    {
-        Ok(result) => result.is_ok(),
-        Err(_) => {
-            accepted.close();
-            accepted.try_recv().is_ok()
-        }
-    };
+    let committed =
+        match tokio::time::timeout(std::time::Duration::from_secs(5), &mut accepted).await {
+            Ok(result) => result.is_ok(),
+            Err(_) => {
+                accepted.close();
+                accepted.try_recv().is_ok()
+            }
+        };
     if !committed {
         let _ = next.request_retirement();
         if host.retire(&next.session).await.is_ok() {
