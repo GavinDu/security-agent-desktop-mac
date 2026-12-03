@@ -373,6 +373,13 @@ impl ToolRegistry {
         }
     }
 
+    /// Native result tickets must use this registry's exact approval gate,
+    /// never an independently supplied authority or a caller-provided epoch.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn native_delivery_gate(&self) -> &ApprovalGate {
+        self.gate.as_ref()
+    }
+
     pub fn is_known(tool: &str) -> bool {
         matches!(tool, "filesystem__read_file" | "bash__run")
     }
