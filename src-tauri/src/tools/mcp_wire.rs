@@ -283,7 +283,13 @@ impl<'de> Visitor<'de> for Strict<'_> {
 /// Bounded duplicate-key rejecting JSON decode shared by structured local
 /// model responses. Newlines are allowed here; stdio framing rejects them.
 pub(crate) fn decode_unique(bytes: &[u8]) -> Result<Value, WireError> {
-    if bytes.len() > MAX_FRAME {
+    decode_unique_with_limit(bytes, MAX_FRAME)
+}
+
+/// Text-only inference has its own existing response byte ceiling.
+/// All callers share the same unique-key, depth and node validation.
+pub(crate) fn decode_unique_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Value, WireError> {
+    if bytes.len() > max_bytes {
         return Err(WireError::Oversize);
     }
     let mut parser = serde_json::Deserializer::from_slice(bytes);
