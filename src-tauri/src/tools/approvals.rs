@@ -576,9 +576,10 @@ mod tests {
                 1
             );
             match action {
-                "resolve" => assert!(gate
-                    .resolve(Uuid::parse_str(&event.id).unwrap(), false)
-                    .await),
+                "resolve" => assert!(
+                    gate.resolve(Uuid::parse_str(&event.id).unwrap(), false)
+                        .await
+                ),
                 "rotate" => {
                     gate.rotate_after_dispatch().await.unwrap();
                 }

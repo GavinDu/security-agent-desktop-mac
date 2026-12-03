@@ -186,7 +186,8 @@ pub fn run() {
                             // Tauri may queue delivery after this callback.
                             // Only a metadata-free wakeup crosses that boundary.
                             let _ = approval_gate.publish_pending_wakeup(&event.id, || {
-                                let _ = handle.emit_to("main", "security-agent://tool-approval", ());
+                                let _ =
+                                    handle.emit_to("main", "security-agent://tool-approval", ());
                             });
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
