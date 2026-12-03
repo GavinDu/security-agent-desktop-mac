@@ -15,7 +15,12 @@ test('approved Unix bash process group survives request abort long enough to rea
   assert.match(code, /tokio::time::timeout\(deadline, async/);
   assert.match(code, /fn shell_timeout_terminates_infinite_streams_without_unbounded_capture/);
   assert.match(code, /let \(cancel_tx, cancel_rx\) = oneshot::channel::<\(\)>\(\)/);
-  assert.match(code, /let _ = result_tx\.send\(run_shell_owned/);
+  const launch = code.slice(code.indexOf('async fn run_approved_shell('), code.indexOf('async fn run_shell_worker'));
+  const owner = code.slice(code.indexOf('async fn run_shell_worker'), code.indexOf('async fn run_shell_owned('));
+  assert.match(launch, /run_shell_worker\(dispatch, move \|cancel_rx\| \{[\s\S]*?run_shell_owned\(command, directory, cancel_rx\)/);
+  assert.match(owner, /tokio::spawn\(async move \{[\s\S]*?let _dispatch = dispatch;[\s\S]*?let _permit = permit;[\s\S]*?let result = execute\(cancel_rx\)\.await;[\s\S]*?let _ = result_tx\.send\(result\);/);
+  assert.match(owner, /let result = result_rx\s*\.await[\s\S]*?drop\(cancel_tx\)/);
+  assert.match(code, /fn canceled_shell_caller_retains_dispatch_until_cleanup_finishes/);
   assert.match(code, /const MAX_ACTIVE_SHELLS: usize = 8/);
   assert.match(code, /static SHELL_PERMITS: OnceLock<Arc<Semaphore>>/);
   assert.match(code, /\.try_acquire_owned\(\)/);
