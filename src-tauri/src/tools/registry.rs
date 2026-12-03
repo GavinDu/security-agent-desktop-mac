@@ -149,7 +149,26 @@ impl Drop for ShellProcessOwner {
 // request immediately closes the sender and wakes this independent bounded
 // worker, which owns the child/group through cleanup and wait/reap.
 #[cfg(unix)]
-async fn run_approved_shell(command: String, directory: PathBuf) -> Result<Value, String> {
+async fn run_approved_shell(
+    command: String,
+    directory: PathBuf,
+    dispatch: OwnedRwLockReadGuard<()>,
+) -> Result<Value, String> {
+    run_shell_worker(dispatch, move |cancel_rx| {
+        run_shell_owned(command, directory, cancel_rx)
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn run_shell_worker<F, Fut>(
+    dispatch: OwnedRwLockReadGuard<()>,
+    execute: F,
+) -> Result<Value, String>
+where
+    F: FnOnce(oneshot::Receiver<()>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<Value, String>> + Send + 'static,
+{
     // This owner-only limit is required even before the separate shared API
     // dispatch gate (#100) merges. Never spawn unbounded cleanup workers.
     let permit = SHELL_PERMITS
@@ -160,8 +179,11 @@ async fn run_approved_shell(command: String, directory: PathBuf) -> Result<Value
     let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
     let (result_tx, result_rx) = oneshot::channel();
     tokio::spawn(async move {
-        let _permit = permit; // Released only after complete group cleanup.
-        let _ = result_tx.send(run_shell_owned(command, directory, cancel_rx).await);
+        // The worker, not the caller, owns both leases through cleanup.
+        let _dispatch = dispatch;
+        let _permit = permit;
+        let result = execute(cancel_rx).await;
+        let _ = result_tx.send(result);
     });
     let result = result_rx
         .await
@@ -252,7 +274,11 @@ async fn run_shell_owned_with_deadline(
 }
 
 #[cfg(not(unix))]
-async fn run_approved_shell(_command: String, _directory: PathBuf) -> Result<Value, String> {
+async fn run_approved_shell(
+    _command: String,
+    _directory: PathBuf,
+    _dispatch: OwnedRwLockReadGuard<()>,
+) -> Result<Value, String> {
     Err("Approved shell execution requires Unix process-group isolation".into())
 }
 
@@ -634,11 +660,13 @@ impl ToolRegistry {
         command: String,
         directory: PathBuf,
     ) -> Result<Value, String> {
-        let _dispatch = self.gate.try_dispatch_for_epoch(epoch)?;
+        let dispatch = self.gate.try_owned_dispatch_for_epoch(epoch)?;
         self.ensure_no_pending_clear()?;
         self.gate.ensure_epoch(epoch)?;
         self.gate.ensure_dispatch_policy("bash__run", admitted)?;
-        run_approved_shell(command, directory).await
+        let result = run_approved_shell(command, directory, dispatch).await?;
+        self.gate.ensure_epoch(epoch)?;
+        Ok(result)
     }
 
     pub async fn invoke(&self, call: ToolCall) -> Result<Value, String> {
@@ -1894,6 +1922,62 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn test_shell_dispatch() -> OwnedRwLockReadGuard<()> {
+        let gate = ApprovalGate::new(HashMap::new());
+        gate.try_owned_dispatch_for_epoch(gate.current_epoch().unwrap())
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn canceled_shell_caller_retains_dispatch_until_cleanup_finishes() {
+        let gate = ApprovalGate::new(HashMap::new());
+        let epoch = gate.current_epoch().unwrap();
+        let dispatch = gate.try_owned_dispatch_for_epoch(epoch).unwrap();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (canceled_tx, canceled_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let caller = tokio::spawn(run_shell_worker(dispatch, move |cancel_rx| async move {
+            entered_tx.send(()).unwrap();
+            assert!(cancel_rx.await.is_err());
+            canceled_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            Err("Command cancelled".into())
+        }));
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(2), canceled_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let rotation = gate.rotate_after_dispatch();
+        tokio::pin!(rotation);
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(
+                    std::future::Future::poll(rotation.as_mut(), cx).is_pending(),
+                )
+            })
+            .await
+        );
+        assert!(gate.ensure_epoch(epoch).is_ok());
+        assert!(gate.try_owned_dispatch_for_epoch(epoch).is_err());
+
+        release_tx.send(()).unwrap();
+        let fresh = tokio::time::timeout(Duration::from_secs(2), rotation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(gate.ensure_epoch(epoch).is_err());
+        assert!(gate.try_owned_dispatch_for_epoch(fresh).is_ok());
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn approved_shell_group_returns_bounded_output_and_reaps_leader() {
         let dir = tempfile::tempdir().unwrap();
@@ -1902,6 +1986,7 @@ mod tests {
             run_approved_shell(
                 "printf 'hello'; printf 'world' >&2".into(),
                 dir.path().to_path_buf(),
+                test_shell_dispatch(),
             ),
         )
         .await
@@ -1926,7 +2011,11 @@ mod tests {
             "sh -c 'trap \"\" TERM; while :; do printf x >> \"{}\"; sleep 0.02; done' & exit 0",
             marker.display()
         );
-        let handle = tokio::spawn(run_approved_shell(command, dir.path().to_path_buf()));
+        let handle = tokio::spawn(run_approved_shell(
+            command,
+            dir.path().to_path_buf(),
+            test_shell_dispatch(),
+        ));
         tokio::time::timeout(Duration::from_secs(5), async {
             while std::fs::metadata(&marker).map_or(true, |meta| meta.len() < 2) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1983,9 +2072,13 @@ mod tests {
             .process_group(0)
             .kill_on_drop(true);
         let mut stranger = unrelated.spawn().unwrap();
-        let result = run_approved_shell("printf isolated".into(), dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let result = run_approved_shell(
+            "printf isolated".into(),
+            dir.path().to_path_buf(),
+            test_shell_dispatch(),
+        )
+        .await
+        .unwrap();
         assert_eq!(result["stdout"], "isolated");
         assert!(
             stranger.try_wait().unwrap().is_none(),
