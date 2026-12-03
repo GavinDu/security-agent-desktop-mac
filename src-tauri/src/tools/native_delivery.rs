@@ -1,6 +1,9 @@
 //! Bounded one-use native file result tickets. This internal primitive is not
 //! exposed to the WebView until the custom scheme integration is accepted.
-use super::registry::{ToolCall, ToolRegistry};
+use super::{
+    approvals::ApprovalEpoch,
+    registry::{ToolCall, ToolRegistry},
+};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -20,6 +23,7 @@ const DENIED: &str = "File read authorization changed";
 struct PendingFile {
     owner: Uuid,
     generation: u64,
+    epoch: ApprovalEpoch,
     expires: Instant,
     value: Value,
     _slot: OwnedSemaphorePermit,
@@ -95,9 +99,16 @@ impl NativeFileTickets {
             return Err(DENIED.to_owned());
         }
         self.purge_expired(Instant::now())?;
+        let gate = self.registry.native_delivery_gate();
+        let epoch = gate.current_epoch().map_err(|_| DENIED.to_owned())?;
         let (generation, slot) = self.registry.reserve_http_file_delivery()?;
         // No synchronous cache mutex or publication guard across an await.
         let value = self.registry.invoke(call).await?;
+        // Approval-before-root lock order matches the HTTP file handoff.
+        // Never wait here: a queued epoch transition invalidates admission.
+        let _dispatch = gate
+            .try_dispatch_for_epoch(epoch)
+            .map_err(|_| DENIED.to_owned())?;
         let _guard = self.registry.try_http_file_handoff(generation)?;
         let mut pending = self.pending.lock().map_err(|_| DENIED.to_owned())?;
         if self.closed.load(Ordering::SeqCst) {
@@ -113,6 +124,7 @@ impl NativeFileTickets {
             PendingFile {
                 owner,
                 generation,
+                epoch,
                 expires: Instant::now() + TICKET_TTL,
                 value,
                 _slot: slot,
@@ -148,6 +160,13 @@ impl NativeFileTickets {
             }
             pending.remove(&ticket).ok_or_else(|| DENIED.to_owned())?
         };
+        // Consume the ticket before checking the original approval epoch;
+        // stale results cannot be retried or rebound to a newer session.
+        let _dispatch = self
+            .registry
+            .native_delivery_gate()
+            .try_dispatch_for_epoch(entry.epoch)
+            .map_err(|_| DENIED.to_owned())?;
         let _guard = self
             .registry
             .try_http_file_handoff(entry.generation)
@@ -158,7 +177,8 @@ impl NativeFileTickets {
         // The final closed check admits this callback. A later lifecycle
         // close cannot retract an already admitted handoff.
         // The entry's capacity lease and the publication guard survive the
-        // entire synchronous callback. Never return file bytes to the caller.
+        // entire synchronous callback, as does the original approval lease.
+        // Never return file bytes to the caller.
         handoff(entry.value);
         Ok(())
     }
@@ -233,6 +253,63 @@ mod tests {
                 .unwrap_err(),
             DENIED
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_file_ticket_handoff_requires_original_approval_epoch() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let (_root, registry, call) = fixture();
+        let store = NativeFileTickets::new(Arc::clone(&registry));
+        let gate = registry.native_delivery_gate();
+        let owner = Uuid::new_v4();
+
+        let stale = store.prepare(owner, call.clone()).await.unwrap();
+        gate.rotate_after_dispatch().await.unwrap();
+        assert_eq!(
+            store
+                .redeem(owner, stale, |_| panic!("stale epoch content"))
+                .unwrap_err(),
+            DENIED
+        );
+        assert!(!store.pending.lock().unwrap().contains_key(&stale));
+
+        let fresh = store.prepare(owner, call.clone()).await.unwrap();
+        let queued = store.prepare(owner, call.clone()).await.unwrap();
+        let mut rotate = pin!(gate.rotate_after_dispatch());
+        store
+            .redeem(owner, fresh, |value| {
+                assert_eq!(value["content"], "NATIVE_TICKET_CANARY");
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(matches!(rotate.as_mut().poll(&mut cx), Poll::Pending));
+                assert_eq!(
+                    store
+                        .redeem(owner, queued, |_| panic!("queued rotation content"))
+                        .unwrap_err(),
+                    DENIED
+                );
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), rotate)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.pending.lock().unwrap().is_empty());
+
+        let terminal = store.prepare(owner, call.clone()).await.unwrap();
+        gate.cancel_pending_for_shutdown().unwrap();
+        assert_eq!(
+            store
+                .redeem(owner, terminal, |_| panic!("retired content"))
+                .unwrap_err(),
+            DENIED
+        );
+        assert!(store.prepare(owner, call).await.is_err());
+        assert!(store.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
