@@ -162,7 +162,8 @@ struct ApprovedShell {
 impl ShellLaunchAuthority {
     fn ensure_before_launch(&self, cancel_rx: &mut oneshot::Receiver<()>) -> Result<(), String> {
         self.gate.ensure_epoch(self.epoch)?;
-        self.gate.ensure_dispatch_policy("bash__run", self.admitted)?;
+        self.gate
+            .ensure_dispatch_policy("bash__run", self.admitted)?;
         // Empty is the only live, uncanceled state. Both a sent signal and
         // a dropped sender deny launch. This is a point-in-time check.
         if !matches!(
@@ -184,7 +185,10 @@ async fn run_approved_shell(
     directory: PathBuf,
     approval: ApprovedShell,
 ) -> Result<Value, String> {
-    let ApprovedShell { dispatch, authority } = approval;
+    let ApprovedShell {
+        dispatch,
+        authority,
+    } = approval;
     run_shell_worker(dispatch, move |cancel_rx| {
         run_shell_owned(command, directory, cancel_rx, authority)
     })
@@ -1991,7 +1995,10 @@ mod tests {
         for scenario in ["cancel", "retire", "strengthen", "valid"] {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("launched");
-            let ApprovedShell { dispatch, authority } = test_shell_dispatch();
+            let ApprovedShell {
+                dispatch,
+                authority,
+            } = test_shell_dispatch();
             let gate = authority.gate.clone();
             let (entered_tx, entered_rx) = oneshot::channel();
             let (release_tx, release_rx) = oneshot::channel();
@@ -2000,13 +2007,8 @@ mod tests {
             let caller = tokio::spawn(run_shell_worker(dispatch, move |cancel_rx| async move {
                 entered_tx.send(()).unwrap();
                 release_rx.await.unwrap();
-                let result = run_shell_owned(
-                    "touch launched".into(),
-                    directory,
-                    cancel_rx,
-                    authority,
-                )
-                .await;
+                let result =
+                    run_shell_owned("touch launched".into(), directory, cancel_rx, authority).await;
                 done_tx.send(result.clone()).unwrap();
                 result
             }));
@@ -2036,7 +2038,7 @@ mod tests {
             }
             match scenario {
                 "cancel" => assert_eq!(result.unwrap_err(), "Command cancelled before launch"),
-                "retire" => assert!(result.is_err()),
+                "retire" => assert_eq!(result.unwrap_err(), "Approval system shutting down"),
                 "strengthen" => assert_eq!(result.unwrap_err(), "Tool now requires approval"),
                 "valid" => assert_eq!(result.unwrap()["exit_code"], 0),
                 _ => unreachable!(),
