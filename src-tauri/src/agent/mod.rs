@@ -211,7 +211,7 @@ impl AgentState {
     #[allow(dead_code)]
     pub(crate) fn retire_settings_writes(
         self: &Arc<Self>,
-    ) -> impl std::future::Future<Output = Result<LegacySettingsDrain, String>> {
+    ) -> impl std::future::Future<Output = Result<LegacySettingsDrain, String>> + '_ {
         let drain = self.retire_approval_dispatch();
         async move {
             let dispatch = drain.await?;
