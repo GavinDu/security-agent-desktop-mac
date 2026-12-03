@@ -92,6 +92,32 @@ impl ApprovalGate {
         self.events.subscribe()
     }
 
+    /// A queued broadcast is only a hint. The native bridge publishes no
+    /// approval metadata, and only wakes for an exact still-pending request.
+    /// Callback must be bounded, synchronous and must not re-enter the gate.
+    pub(crate) fn publish_pending_wakeup<T>(
+        &self,
+        id: &str,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        let id = Uuid::parse_str(id).map_err(|_| "Approval context changed")?;
+        let pending = self
+            .pending
+            .lock()
+            .map_err(|_| "Approval system unavailable")?;
+        if self.shutting_down.load(Ordering::SeqCst)
+            || !pending
+                .entries
+                .get(&id)
+                .is_some_and(|entry| !entry.sender.is_closed())
+        {
+            return Err("Approval context changed".into());
+        }
+        let result = publish();
+        drop(pending);
+        Ok(result)
+    }
+
     /// Point-in-time readback from the same bounded map as resolution.
     /// Never recover poisoned state or publish a snapshot after shutdown.
     /// Only the trusted main native command may expose this metadata.
@@ -530,6 +556,44 @@ impl ApprovalGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn queued_approval_wakeup_requires_exact_live_request() {
+        let gate = ApprovalGate::new(HashMap::new());
+        let mut events = gate.subscribe();
+        for action in ["resolve", "rotate", "retire"] {
+            let ask = gate.require_explicit_ask("local__read", "private preview");
+            tokio::pin!(ask);
+            let event = tokio::select! {
+                event = events.recv() => event.unwrap(),
+                _ = &mut ask => panic!("Ask unexpectedly completed"),
+            };
+            assert_eq!(
+                gate.publish_pending_wakeup(&event.id, || {
+                    assert!(gate.pending.try_lock().is_err());
+                    1
+                })
+                .unwrap(),
+                1
+            );
+            match action {
+                "resolve" => assert!(gate
+                    .resolve(Uuid::parse_str(&event.id).unwrap(), false)
+                    .await),
+                "rotate" => {
+                    gate.rotate_after_dispatch().await.unwrap();
+                }
+                "retire" => {
+                    gate.cancel_pending_for_shutdown().unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(ask.await.is_err());
+            assert!(gate
+                .publish_pending_wakeup(&event.id, || panic!("stale wakeup"))
+                .is_err());
+        }
+    }
+
     #[tokio::test]
     async fn publication_holds_pending_epoch_through_callback() {
         let gate = ApprovalGate::new(HashMap::new());
