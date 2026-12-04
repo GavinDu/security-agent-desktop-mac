@@ -220,12 +220,35 @@ mod tests {
         assert!(path.exists());
     }
 
-    // A duplicate descriptor models the inherited open-file description
-    // between fork and exec. This isolates the mechanism without forking
-    // a multithreaded Rust test harness or changing the production guard.
+    // Run the close-only diagnostic in an exact-test child. Other tests in
+    // the parent may spawn processes while the raw descriptor is open;
+    // their inherited descriptions would invalidate the "last close"
+    // premise. The child owns the fixture and does not spawn descendants.
     #[cfg(unix)]
     #[test]
     fn duplicate_open_description_retains_lock_until_last_close() {
+        const PROBE: &str = "SECURITY_AGENT_TEST_DUPLICATE_DESCRIPTION_PROBE";
+        if std::env::var_os(PROBE).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "single_instance::tests::duplicate_open_description_retains_lock_until_last_close",
+                    "--nocapture",
+                ])
+                .env(PROBE, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "Isolated singleton close-only diagnostic failed: {}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "Isolated singleton close-only diagnostic did not execute"
+            );
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop-instance.lock");
         // Raw file deliberately models the former close-only guard behavior.
