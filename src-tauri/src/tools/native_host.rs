@@ -133,7 +133,8 @@ impl NativeFileHost {
     pub(crate) fn retire_legacy<'a>(
         self: &Arc<Self>,
         state: &'a Arc<AgentState>,
-    ) -> Result<impl std::future::Future<Output = Result<LegacyNativeDrain, String>> + 'a, String> {
+    ) -> Result<impl std::future::Future<Output = Result<LegacyNativeDrain, String>> + 'a, String>
+    {
         if !self.registry.ptr_eq(&Arc::downgrade(&state.registry)) {
             return Err("Legacy document registry identity changed".into());
         }
