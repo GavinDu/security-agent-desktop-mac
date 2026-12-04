@@ -27,13 +27,24 @@ pub async fn get_agent_settings(
     state: State<'_, Arc<AgentState>>,
 ) -> Result<AgentSettingsSnapshot, String> {
     navigation::ensure_privileged_webview(&window)?;
+    read_agent_settings(&state).await
+}
+
+async fn read_agent_settings(state: &AgentState) -> Result<AgentSettingsSnapshot, String> {
     state.ensure_running()?;
+    let epoch = state.gate.current_epoch()?;
     // The same mutex protects root mutations AND their revision. Taking it
     // before the settings lock yields a coherent snapshot with no mixed epoch.
     let revision = state.root_mutations.lock().await;
-    let settings = state.settings.lock().await.clone();
+    state.ensure_running()?;
+    state.gate.ensure_epoch(epoch)?;
+    let settings = state.settings.lock().await;
+    state.ensure_running()?;
+    state.gate.ensure_epoch(epoch)?;
+    // This is a point-in-time readback fence, not a guarantee about when
+    // ordinary Tauri IPC subsequently delivers the serialized response.
     Ok(AgentSettingsSnapshot {
-        settings,
+        settings: settings.clone(),
         root_revision: revision.token(),
     })
 }
@@ -453,6 +464,62 @@ mod tests {
     use super::*;
     use crate::tools::approvals::ApprovalGate;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn native_settings_readback_rejects_retirement_or_rotation_while_waiting() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        for wait_on_root in [true, false] {
+            for retire in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let state = AgentState::new(
+                    "readback-fixture".into(),
+                    "127.0.0.1:8080".parse().unwrap(),
+                    AgentSettings {
+                        allowed_roots: vec![root.path().to_string_lossy().into_owned()],
+                        ..AgentSettings::default()
+                    },
+                )
+                .unwrap();
+                let expected = state.root_mutations.lock().await.token();
+                let held_root = if wait_on_root {
+                    Some(state.root_mutations.lock().await)
+                } else {
+                    None
+                };
+                let held_settings = if wait_on_root {
+                    None
+                } else {
+                    Some(state.settings.lock().await)
+                };
+                let mut readback = pin!(read_agent_settings(&state));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(matches!(readback.as_mut().poll(&mut cx), Poll::Pending));
+                if retire {
+                    state.begin_shutdown();
+                } else {
+                    state.gate.rotate_after_dispatch().await.unwrap();
+                }
+                drop(held_settings);
+                drop(held_root);
+                assert!(readback.await.is_err());
+                if retire {
+                    assert!(read_agent_settings(&state).await.is_err());
+                } else {
+                    let snapshot = read_agent_settings(&state).await.unwrap();
+                    assert_eq!(snapshot.root_revision, expected);
+                    assert_eq!(
+                        snapshot.settings.allowed_roots,
+                        state.settings.lock().await.allowed_roots
+                    );
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn native_unfenced_file_read_is_hidden_and_denied_before_dispatch() {
