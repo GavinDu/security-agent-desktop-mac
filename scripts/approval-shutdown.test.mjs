@@ -65,8 +65,10 @@ test('dormant workspace worker belongs only to trusted native lifecycle (#322)',
   assert.match(native, /document\.with_active_document\(/);
   assert.doesNotMatch(native.split('#[cfg(test)]')[0], /\.activate\(|\.enroll\(|\.run\(|state\.gate/);
   const setup = app.slice(app.indexOf('.setup('), app.indexOf('.build(tauri::generate_context'));
-  assert.ok(setup.indexOf('app.manage(instance)') < setup.indexOf('WorkspaceWorker::start('));
-  assert.ok(setup.indexOf('AgentState::new_with_local_model(') < setup.indexOf('WorkspaceWorker::start('));
+  assert.ok(setup.indexOf('app.manage(instance)') < setup.indexOf('WorkspaceWorker::start_legacy_bound('));
+  assert.ok(setup.indexOf('AgentState::new_with_local_model(') < setup.indexOf('WorkspaceWorker::start_legacy_bound('));
+  assert.ok(setup.indexOf('let native_host =') < setup.indexOf('WorkspaceWorker::start_legacy_bound('));
+  assert.doesNotMatch(setup, /\.release_legacy_activation\(/);
   assert.match(setup, /app\.manage\(WorkspaceHost::new\(worker\)\)/);
   assert.doesNotMatch(setup, /worker\.(enroll|activate)\(/);
   const events = app.slice(app.indexOf('.on_window_event('), app.indexOf('.setup('));

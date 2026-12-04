@@ -13,13 +13,6 @@ use crate::{
         mcp_catalog::McpPolicy,
     },
 };
-use std::{
-    collections::BTreeSet,
-    net::SocketAddrV4,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
-use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 #[cfg(any(target_os = "macos", test))]
 use crate::{
     agent::AgentState,
@@ -27,6 +20,13 @@ use crate::{
 };
 #[cfg(any(target_os = "macos", test))]
 use std::sync::Weak;
+use std::{
+    collections::BTreeSet,
+    net::SocketAddrV4,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use uuid::Uuid;
 
 const CAPACITY: usize = 4;
