@@ -27,7 +27,8 @@ test('catalog is not treated as authorization; Disabled still gates invoke (#150
   assert.match(invoke, /self\s*\.gate\s*\.require_policy_for_epoch\(\s*epoch,\s*"bash__run"/);
   const shell = registry.slice(registry.indexOf('async fn dispatch_approved_shell('), registry.indexOf('pub async fn invoke('));
   assert.match(shell, /self\.gate\.try_owned_dispatch_for_epoch\(epoch\)\?/);
-  assert.match(shell, /run_approved_shell\(command, directory, dispatch\)\.await\?/);
+  assert.match(shell, /let approval = ApprovedShell \{\s*dispatch,\s*authority: ShellLaunchAuthority \{\s*gate: self\.gate\.clone\(\),\s*epoch,\s*admitted,/);
+  assert.match(shell, /run_approved_shell\(command, directory, approval\)\.await\?/);
   const owner = registry.slice(registry.indexOf('async fn run_shell_worker'), registry.indexOf('async fn run_shell_owned('));
   assert.match(owner, /tokio::spawn\(async move \{[\s\S]*?let _dispatch = dispatch;[\s\S]*?let _permit = permit;[\s\S]*?execute\(cancel_rx\)\.await/);
   assert.match(registry, /fn canceled_shell_caller_retains_dispatch_until_cleanup_finishes\(\)/);
