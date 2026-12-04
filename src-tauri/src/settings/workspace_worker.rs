@@ -48,8 +48,8 @@ enum Command {
     Enroll(Reply<AccountId>),
     Accounts(Reply<Vec<AccountId>>),
     Catalog(ActiveSession, Reply<Vec<serde_json::Value>>),
-    Activate(AccountId, Reply<SessionSignal>),
-    Replace(ActiveSession, AccountId, Reply<SessionSignal>),
+    Activate(AccountId, Reply<ActivationOffer>),
+    Replace(ActiveSession, AccountId, Reply<ActivationOffer>),
     AddStdio(
         ActiveSession,
         String,
@@ -87,6 +87,50 @@ struct Control {
 pub(crate) struct WorkspaceClient {
     tx: mpsc::WeakSender<Command>,
     signal: Arc<Mutex<Control>>,
+}
+
+/// A buffered reply is not trusted acceptance. Until this move-only offer
+/// is consumed, no session is visible through Control.active.
+struct ActivationOffer {
+    signal: SessionSignal,
+    control: Arc<Mutex<Control>>,
+    ack: Option<oneshot::Sender<()>>,
+    accepted: bool,
+}
+
+impl ActivationOffer {
+    fn accept(mut self, client: &WorkspaceClient) -> Result<SessionSignal, String> {
+        if !Arc::ptr_eq(&self.control, &client.signal) {
+            return Err("Workspace activation authority changed".into());
+        }
+        let mut control = client
+            .signal
+            .lock()
+            .map_err(|_| "Workspace signal unavailable")?;
+        if control.stopping || control.active.is_some() {
+            return Err("Workspace activation unavailable".into());
+        }
+        self.signal.gate.ensure_running()?;
+        // The worker cannot process another command until it receives the
+        // ack. Its next control read is serialized by this same mutex.
+        self.ack
+            .take()
+            .ok_or("Workspace activation unavailable")?
+            .send(())
+            .map_err(|_| "Workspace activation expired")?;
+        control.catalog_revision = Uuid::new_v4();
+        control.active = Some(self.signal.clone());
+        self.accepted = true;
+        Ok(self.signal.clone())
+    }
+}
+
+impl Drop for ActivationOffer {
+    fn drop(&mut self) {
+        if !self.accepted {
+            let _ = self.signal.request_retirement();
+        }
+    }
 }
 
 /// Trusted in-process approval capability. Cannot be deserialized or
@@ -444,8 +488,7 @@ impl WorkspaceClient {
     pub(crate) async fn activate(&self, account: AccountId) -> Result<SessionSignal, String> {
         let (tx, rx) = oneshot::channel();
         self.submit(Command::Activate(account, tx))?;
-        let next = receive(rx).await?;
-        self.confirm_activation(next)
+        receive(rx).await?.accept(self)
     }
 
     // Trusted host only. Close the exact old gate even when the queue is
@@ -475,8 +518,7 @@ impl WorkspaceClient {
         }
         let (tx, rx) = oneshot::channel();
         self.submit(Command::Replace(expected.session, target, tx))?;
-        let next = receive(rx).await?;
-        self.confirm_activation(next)
+        receive(rx).await?.accept(self)
     }
 
     pub(crate) fn approval_lease(
@@ -699,8 +741,8 @@ impl WorkspaceClient {
         self.submit(Command::Retire(signal.session, tx))?;
         receive(rx).await
     }
-    // Trusted readback when the activation reply was delivered but the
-    // receiver was dropped before observing it. Never auto-activate again.
+    // Trusted readback of a consumed activation only. An unaccepted
+    // offer is intentionally invisible, even after its reply was sent.
     pub(crate) fn current_signal(&self) -> Result<Option<SessionSignal>, String> {
         let control = self
             .signal
@@ -763,43 +805,65 @@ async fn receive<T>(rx: oneshot::Receiver<Result<T, String>>) -> Result<T, Strin
     rx.await.map_err(|_| "Workspace worker unavailable")?
 }
 
+// Close before inspecting a timed-out acknowledgment. A sender that won
+// the race before close is accepted; later sends cannot publish authority.
+async fn await_activation_ack(
+    mut accepted: oneshot::Receiver<()>,
+    deadline: std::time::Duration,
+) -> bool {
+    match tokio::time::timeout(deadline, &mut accepted).await {
+        Ok(result) => result.is_ok(),
+        Err(_) => {
+            accepted.close();
+            accepted.try_recv().is_ok()
+        }
+    }
+}
+
 async fn publish_activation<S: Store>(
     host: &mut WorkspaceRuntime<S>,
     active: &mut Option<ActiveSession>,
-    signal: &Mutex<Control>,
+    signal: &Arc<Mutex<Control>>,
     account: AccountId,
-    reply: Reply<SessionSignal>,
+    reply: Reply<ActivationOffer>,
 ) {
     if reply.is_closed() {
         return;
     }
-    let result = host.activate(account).and_then(|session| {
+    let next = match host.activate(account).and_then(|session| {
         *active = Some(session);
-        let next = SessionSignal {
+        Ok(SessionSignal {
             session,
             gate: host.gate(&session)?,
-        };
-        let mut control = match signal.lock() {
-            Ok(control) => control,
-            Err(_) => {
-                let _ = next.request_retirement();
-                return Err("Workspace signal unavailable".into());
-            }
-        };
-        if control.stopping {
-            let _ = next.request_retirement();
-            return Err("Workspace worker stopping".into());
+        })
+    }) {
+        Ok(next) => next,
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            return;
         }
-        control.catalog_revision = Uuid::new_v4();
-        control.active = Some(next.clone());
-        Ok(next)
-    });
-    if let Err(Ok(lost)) = reply.send(result) {
-        let _ = lost.request_retirement();
-        if host.retire(&lost.session).await.is_ok() {
+    };
+    let (ack, accepted) = oneshot::channel();
+    let offer = ActivationOffer {
+        signal: next.clone(),
+        control: Arc::clone(signal),
+        ack: Some(ack),
+        accepted: false,
+    };
+    let _ = reply.send(Ok(offer));
+
+    // Only a consumed offer may publish authority.
+    if !await_activation_ack(accepted, std::time::Duration::from_secs(5)).await {
+        let _ = next.request_retirement();
+        if host.retire(&next.session).await.is_ok() {
             *active = None;
             if let Ok(mut current) = signal.lock() {
-                current.active = None;
+                // A failed offer must never erase an unrelated session.
+                if current.active.as_ref().is_some_and(|current| {
+                    current.session == next.session && Arc::ptr_eq(&current.gate, &next.gate)
+                }) {
+                    current.active = None;
+                }
             }
         }
     }
@@ -1020,6 +1084,90 @@ IFS= read -r line || exit 4
 printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"fixture"}]}}'
 IFS= read -r line
 "#;
+    #[tokio::test]
+    async fn activation_ack_deadline_denies_late_send_and_preserves_ready_ack() {
+        let (ack, accepted) = oneshot::channel();
+        ack.send(()).unwrap();
+        assert!(await_activation_ack(accepted, Duration::ZERO).await);
+        let (ack, accepted) = oneshot::channel();
+        assert!(!await_activation_ack(accepted, Duration::ZERO).await);
+        assert!(ack.send(()).is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_unaccepted_activation_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let account = worker.enroll().await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        worker.submit(Command::Activate(account, tx)).unwrap();
+        let offer = tokio::time::timeout(Duration::from_secs(2), receive(rx))
+            .await
+            .unwrap()
+            .unwrap();
+        let old = offer.signal.clone();
+        assert!(worker.current_signal().unwrap().is_none());
+        close_current(&worker.signal).unwrap();
+        assert_eq!(
+            offer.accept(&worker.client).err().unwrap(),
+            "Workspace activation unavailable"
+        );
+        assert!(old.gate().ensure_running().is_err());
+        assert!(worker.current_signal().is_err());
+        worker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn abandoned_activation_offer_is_invisible_and_retired_before_next_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let a = worker.enroll().await.unwrap();
+        let b = worker.enroll().await.unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        worker.submit(Command::Activate(a, tx)).unwrap();
+        let offer = tokio::time::timeout(Duration::from_secs(2), receive(rx))
+            .await
+            .unwrap()
+            .unwrap();
+        let abandoned = offer.signal.clone();
+        assert!(worker.current_signal().unwrap().is_none());
+        drop(offer);
+        assert!(abandoned.gate().ensure_running().is_err());
+        let fresh = worker.activate(b).await.unwrap();
+        assert!(worker.current_signal().unwrap().unwrap().session() == fresh.session());
+        assert!(worker.confirm_activation(abandoned).is_err());
+        worker.retire(&fresh).await.unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        worker.submit(Command::Activate(a, tx)).unwrap();
+        let offer = tokio::time::timeout(Duration::from_secs(2), receive(rx))
+            .await
+            .unwrap()
+            .unwrap();
+        let rejected = offer.signal.clone();
+        let other_dir = tempfile::tempdir().unwrap();
+        let mut other = WorkspaceWorker::start(other_dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            offer.accept(&other.client).err().unwrap(),
+            "Workspace activation authority changed"
+        );
+        assert!(rejected.gate().ensure_running().is_err());
+        assert!(other.current_signal().unwrap().is_none());
+        let next = worker.activate(a).await.unwrap();
+        let replaced = worker.replace(&next, b).await.unwrap();
+        assert!(next.gate().ensure_running().is_err());
+        assert!(replaced.gate().ensure_running().is_ok());
+        worker.stop().await.unwrap();
+        other.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn replacement_queue_pressure_closes_exact_old_gate_before_error() {
         let dir = tempfile::tempdir().unwrap();
