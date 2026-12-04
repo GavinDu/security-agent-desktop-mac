@@ -47,10 +47,14 @@ pub fn router(state: Arc<AgentState>) -> Router {
 }
 
 pub async fn serve(listener: TcpListener, state: Arc<AgentState>) -> Result<(), std::io::Error> {
+    let retirement = Arc::clone(&state);
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        retirement.wait_listener_shutdown().await;
+    })
     .await
 }
 
@@ -74,7 +78,13 @@ fn safe_listener_log_reason(kind: std::io::ErrorKind) -> &'static str {
 async fn serve_with_retry_interval(state: Arc<AgentState>, retry: Duration) {
     let mut prior_bind_error = None;
     loop {
-        match TcpListener::bind(state.bind).await {
+        // Terminal retirement is sticky and wins even if bind is ready.
+        let bound = tokio::select! {
+            biased;
+            _ = state.wait_listener_shutdown() => break,
+            result = TcpListener::bind(state.bind) => result,
+        };
+        match bound {
             Ok(listener) => {
                 prior_bind_error = None;
                 state.mark_listener_online().await;
@@ -102,8 +112,15 @@ async fn serve_with_retry_interval(state: Arc<AgentState>, retry: Duration) {
                 state.mark_listener_failed(&error).await;
             }
         }
-        tokio::time::sleep(retry).await;
+        tokio::select! {
+            biased;
+            _ = state.wait_listener_shutdown() => break,
+            _ = tokio::time::sleep(retry) => {}
+        }
     }
+    // Only publish stopped after the listener and its graceful drain
+    // return. A stalled client may delay drain; no bounded-drain claim.
+    state.mark_listener_stopped().await;
 }
 
 /// A Host header is not an authentication factor, and must never redefine
@@ -933,6 +950,81 @@ mod tests {
         );
         assert!(state.ensure_running().is_err());
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn actual_listener_retirement_drains_inflight_chat_without_disclosure() {
+        use crate::agent::local_model::LocalModelProvider;
+        use tokio::sync::Notify;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move |Json(_): Json<Value>| {
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Json(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"LIVE_RETIRED_CANARY"}}]}))
+                    }
+                }
+            }),
+        );
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(address) = upstream.local_addr().unwrap() else {
+            panic!("IPv4 fixture required");
+        };
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(upstream, fake).await.unwrap();
+        });
+        let state = AgentState::new_with_local_model(
+            "live-retirement-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+            Some(LocalModelProvider::for_test(address)),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let actual = listener.local_addr().unwrap();
+        let runner = tokio::spawn(serve(listener, Arc::clone(&state)));
+        // Use the configured authority on a test-only ephemeral TCP port.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let pending = tokio::spawn(async move {
+            let response = client
+                .post(format!("http://{actual}/chat"))
+                .header("host", "127.0.0.1:8080")
+                .bearer_auth("live-retirement-fixture")
+                .header("content-type", "application/json")
+                .body(r#"{"message":"question"}"#)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let bytes = response.bytes().await.unwrap();
+            (status, bytes)
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        state.begin_shutdown();
+        release.notify_one();
+        let (status, bytes) = tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, 503);
+        assert!(!String::from_utf8_lossy(&bytes).contains("LIVE_RETIRED_CANARY"));
+        tokio::time::timeout(Duration::from_secs(5), runner)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        upstream_task.abort();
     }
 
     #[tokio::test]
@@ -2333,8 +2425,61 @@ mod tests {
         })
         .await
         .expect("listener did not recover after its port became available");
-        runner.abort();
-        let _ = runner.await;
+        let response = reqwest::Client::new()
+            .get(format!("http://{bind}/tools"))
+            .bearer_auth("not-a-live-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let _ = response.bytes().await.unwrap();
+
+        // Process retirement must close the real server and stop rebinding.
+        state.begin_shutdown();
+        tokio::time::timeout(Duration::from_secs(3), runner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.status_snapshot().await["online"], false);
+        let blocking = TcpListener::bind(bind).await.unwrap();
+
+        // A canceled/unpolled trusted drain also interrupts a bind retry,
+        // even when the retry timer is far in the future.
+        let retry_state =
+            AgentState::new("retry-fixture".into(), bind, AgentSettings::default()).unwrap();
+        let runner = tokio::spawn(serve_with_retry_interval(
+            retry_state.clone(),
+            Duration::from_secs(60),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if retry_state.status_snapshot().await["error"]
+                    == "Local agent port 8080 is already in use"
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(retry_state.retire_approval_dispatch());
+        tokio::time::timeout(Duration::from_secs(3), runner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry_state.status_snapshot().await["online"], false);
+        drop(blocking);
+
+        // Retirement preceding listener startup must not bind at all.
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            serve_with_retry_interval(retry_state.clone(), Duration::from_secs(60)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry_state.status_snapshot().await["online"], false);
+        let _free = TcpListener::bind(bind).await.unwrap();
     }
 
     #[tokio::test]
