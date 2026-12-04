@@ -23,7 +23,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{atomic::AtomicBool, Arc},
 };
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 use uuid::Uuid;
 
 /// Session-scoped revision is checked under the same mutex as native root writes.
@@ -95,6 +95,7 @@ pub struct AgentState {
     pub(crate) root_clear_requests: Arc<Semaphore>,
     pub settings: Mutex<AgentSettings>,
     listener_error: RwLock<Option<String>>,
+    listener_shutdown: watch::Sender<bool>,
 }
 
 /// Narrow proof that the exact legacy approval dispatch authority has
@@ -174,6 +175,7 @@ impl AgentState {
             root_clear_requests: Arc::new(Semaphore::new(1)),
             settings: Mutex::new(settings),
             listener_error: RwLock::new(None),
+            listener_shutdown: watch::channel(false).0,
         }))
     }
 
@@ -183,6 +185,14 @@ impl AgentState {
     pub(crate) fn begin_shutdown(&self) {
         self.registry.begin_shutdown();
         let _ = self.gate.cancel_pending_for_shutdown();
+        self.listener_shutdown.send_replace(true);
+    }
+
+    // Sticky terminal notification: retirement before subscription must
+    // also stop the listener. No reset or public IPC authority.
+    pub(crate) async fn wait_listener_shutdown(&self) {
+        let mut shutdown = self.listener_shutdown.subscribe();
+        let _ = shutdown.wait_for(|retired| *retired).await;
     }
 
     /// Trusted Rust-only prerequisite for a future account transition.
@@ -195,6 +205,7 @@ impl AgentState {
     ) -> impl std::future::Future<Output = Result<LegacyDispatchDrain, String>> {
         self.registry.begin_shutdown();
         let closed = self.gate.cancel_pending_for_shutdown();
+        self.listener_shutdown.send_replace(true);
         let state = Arc::clone(self);
         async move {
             closed?;
