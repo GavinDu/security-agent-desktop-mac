@@ -868,7 +868,8 @@ async fn publish_activation<S: Store>(
     let registered = signal
         .lock()
         .map(|mut control| {
-            if control.stopping || control.active.is_some() || control.pending_activation.is_some() {
+            if control.stopping || control.active.is_some() || control.pending_activation.is_some()
+            {
                 return false;
             }
             control.pending_activation = Some(PendingActivation {
