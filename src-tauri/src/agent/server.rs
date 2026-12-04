@@ -47,10 +47,14 @@ pub fn router(state: Arc<AgentState>) -> Router {
 }
 
 pub async fn serve(listener: TcpListener, state: Arc<AgentState>) -> Result<(), std::io::Error> {
+    let retirement = Arc::clone(&state);
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        retirement.wait_listener_shutdown().await;
+    })
     .await
 }
 
@@ -74,7 +78,13 @@ fn safe_listener_log_reason(kind: std::io::ErrorKind) -> &'static str {
 async fn serve_with_retry_interval(state: Arc<AgentState>, retry: Duration) {
     let mut prior_bind_error = None;
     loop {
-        match TcpListener::bind(state.bind).await {
+        // Terminal retirement is sticky and wins even if bind is ready.
+        let bound = tokio::select! {
+            biased;
+            _ = state.wait_listener_shutdown() => break,
+            result = TcpListener::bind(state.bind) => result,
+        };
+        match bound {
             Ok(listener) => {
                 prior_bind_error = None;
                 state.mark_listener_online().await;
@@ -102,8 +112,15 @@ async fn serve_with_retry_interval(state: Arc<AgentState>, retry: Duration) {
                 state.mark_listener_failed(&error).await;
             }
         }
-        tokio::time::sleep(retry).await;
+        tokio::select! {
+            biased;
+            _ = state.wait_listener_shutdown() => break,
+            _ = tokio::time::sleep(retry) => {}
+        }
     }
+    // Only publish stopped after the listener and its graceful drain
+    // return. A stalled client may delay drain; no bounded-drain claim.
+    state.mark_listener_stopped().await;
 }
 
 /// A Host header is not an authentication factor, and must never redefine
@@ -2333,8 +2350,61 @@ mod tests {
         })
         .await
         .expect("listener did not recover after its port became available");
-        runner.abort();
-        let _ = runner.await;
+        let response = reqwest::Client::new()
+            .get(format!("http://{bind}/tools"))
+            .bearer_auth("not-a-live-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let _ = response.bytes().await.unwrap();
+
+        // Process retirement must close the real server and stop rebinding.
+        state.begin_shutdown();
+        tokio::time::timeout(Duration::from_secs(3), runner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.status_snapshot().await["online"], false);
+        let blocking = TcpListener::bind(bind).await.unwrap();
+
+        // A canceled/unpolled trusted drain also interrupts a bind retry,
+        // even when the retry timer is far in the future.
+        let retry_state =
+            AgentState::new("retry-fixture".into(), bind, AgentSettings::default()).unwrap();
+        let runner = tokio::spawn(serve_with_retry_interval(
+            retry_state.clone(),
+            Duration::from_secs(60),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if retry_state.status_snapshot().await["error"]
+                    == "Local agent port 8080 is already in use"
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(retry_state.retire_approval_dispatch());
+        tokio::time::timeout(Duration::from_secs(3), runner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry_state.status_snapshot().await["online"], false);
+        drop(blocking);
+
+        // Retirement preceding listener startup must not bind at all.
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            serve_with_retry_interval(retry_state.clone(), Duration::from_secs(60)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry_state.status_snapshot().await["online"], false);
+        let _free = TcpListener::bind(bind).await.unwrap();
     }
 
     #[tokio::test]
