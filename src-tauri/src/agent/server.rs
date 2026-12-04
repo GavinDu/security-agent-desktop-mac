@@ -409,7 +409,8 @@ fn tool_success(value: Value, delivery: Option<FileDelivery>) -> Response {
     response
 }
 
-/// Owned bounded response admission travels with the deferred first frame.
+/// Shared bounded model/shell response admission travels with the deferred
+/// first frame. Shell success uses the same exact-epoch handoff fence.
 struct ModelDelivery {
     state: Arc<AgentState>,
     epoch: crate::tools::approvals::ApprovalEpoch,
@@ -472,10 +473,7 @@ impl http_body::Body for FencedModelBody {
     }
 }
 
-fn model_success(
-    completion: crate::agent::local_model::Completion,
-    delivery: ModelDelivery,
-) -> Response {
+fn model_success(completion: impl serde::Serialize, delivery: ModelDelivery) -> Response {
     let data = match serde_json::to_vec(&completion) {
         Ok(bytes) => Bytes::from(bytes),
         Err(_) => return retired_response(),
@@ -525,8 +523,19 @@ async fn invoke_tool(
         Ok(delivery) => delivery,
         Err(error) => return delivery_error(error),
     };
+    let shell_delivery = if call.name == "bash__run" {
+        match ModelDelivery::reserve(&state) {
+            Ok(delivery) => Some(delivery),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
     match state.registry.invoke(call).await {
-        Ok(data) => tool_success(json!({"result":data}), delivery),
+        Ok(data) => match shell_delivery {
+            Some(shell) => model_success(json!({"result":data}), shell),
+            None => tool_success(json!({"result":data}), delivery),
+        },
         Err(message) => (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response(),
     }
 }
@@ -558,11 +567,23 @@ async fn chat(
             Ok(delivery) => delivery,
             Err(error) => return delivery_error(error),
         };
+        let shell_delivery = if name == "bash__run" {
+            match ModelDelivery::reserve(&state) {
+                Ok(delivery) => Some(delivery),
+                Err(response) => return response,
+            }
+        } else {
+            None
+        };
         return match state.registry.invoke(call).await {
-            Ok(output) => tool_success(
-                json!({"message":request.message,"tool_name":name,"tool_result":output}),
-                delivery,
-            ),
+            Ok(output) => {
+                let value =
+                    json!({"message":request.message,"tool_name":name,"tool_result":output});
+                match shell_delivery {
+                    Some(shell) => model_success(value, shell),
+                    None => tool_success(value, delivery),
+                }
+            }
             Err(error) => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error":error,"tool_name":name})),
@@ -664,6 +685,91 @@ mod tests {
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_http_first_frame_denies_retired_epoch_on_both_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        for route in ["/tools", "/chat"] {
+            let state = AgentState::new(
+                "shell-frame-fixture".into(),
+                "127.0.0.1:8080".parse().unwrap(),
+                AgentSettings {
+                    allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
+                    policies: std::collections::HashMap::from([(
+                        "bash__run".into(),
+                        crate::tools::approvals::Policy::Auto,
+                    )]),
+                },
+            )
+            .unwrap();
+            let app = router(state.clone());
+            let request = || {
+                let call = json!({
+                    "name":"bash__run",
+                    "arguments":{"command":"printf SHELL_FRAME_CANARY","cwd":dir.path()}
+                });
+                let body = if route == "/chat" {
+                    json!({"message":"fixture","tool_call":call})
+                } else {
+                    call
+                };
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri(route)
+                    .header("authorization", "Bearer shell-frame-fixture")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                req.extensions_mut().insert(ConnectInfo(
+                    "127.0.0.1:41000".parse::<SocketAddr>().unwrap(),
+                ));
+                req
+            };
+            let capacity = crate::agent::MAX_CONCURRENT_TOOL_REQUESTS;
+            let good = app.clone().oneshot(request()).await.unwrap();
+            assert_eq!(good.status(), StatusCode::OK);
+            assert_eq!(good.headers()[header::CACHE_CONTROL], "no-store");
+            assert!(!good.headers().contains_key(header::CONTENT_LENGTH));
+            assert_eq!(state.model_delivery_slots.available_permits(), capacity - 1);
+            let bytes = good.into_body().collect().await.unwrap().to_bytes();
+            assert!(String::from_utf8_lossy(&bytes).contains("SHELL_FRAME_CANARY"));
+            assert_eq!(state.model_delivery_slots.available_permits(), capacity);
+
+            let stale = app.clone().oneshot(request()).await.unwrap();
+            assert_eq!(stale.status(), StatusCode::OK);
+            state.gate.rotate_after_dispatch().await.unwrap();
+            let bytes = stale.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"error":"Agent session retired"})
+            );
+            let dropped = app.clone().oneshot(request()).await.unwrap();
+            drop(dropped);
+            assert_eq!(state.model_delivery_slots.available_permits(), capacity);
+            let occupied = state
+                .model_delivery_slots
+                .clone()
+                .acquire_many_owned(capacity as u32)
+                .await
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request()).await.unwrap().status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+            drop(occupied);
+
+            let retired = app.oneshot(request()).await.unwrap();
+            assert_eq!(retired.status(), StatusCode::OK);
+            state.begin_shutdown();
+            let bytes = retired.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"error":"Agent session retired"})
+            );
+            assert_eq!(state.model_delivery_slots.available_permits(), capacity);
+        }
+    }
 
     #[tokio::test]
     async fn local_model_first_frame_denies_after_epoch_rotation_or_terminal_shutdown() {
