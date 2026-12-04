@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use uuid::Uuid;
 
 const CAPACITY: usize = 4;
@@ -73,11 +73,17 @@ enum Command {
     Stop(Reply<()>),
 }
 
+struct PendingActivation {
+    signal: SessionSignal,
+    canceled: Arc<Notify>,
+}
+
 #[derive(Default)]
 struct Control {
     stopping: bool,
     stopped_cleanly: bool,
     active: Option<SessionSignal>,
+    pending_activation: Option<PendingActivation>,
     catalog_revision: Uuid,
 }
 
@@ -110,6 +116,12 @@ impl ActivationOffer {
         if control.stopping || control.active.is_some() {
             return Err("Workspace activation unavailable".into());
         }
+        if !control.pending_activation.as_ref().is_some_and(|pending| {
+            pending.signal.session == self.signal.session
+                && Arc::ptr_eq(&pending.signal.gate, &self.signal.gate)
+        }) {
+            return Err("Workspace activation unavailable".into());
+        }
         self.signal.gate.ensure_running()?;
         // The worker cannot process another command until it receives the
         // ack. Its next control read is serialized by this same mutex.
@@ -118,6 +130,7 @@ impl ActivationOffer {
             .ok_or("Workspace activation unavailable")?
             .send(())
             .map_err(|_| "Workspace activation expired")?;
+        control.pending_activation = None;
         control.catalog_revision = Uuid::new_v4();
         control.active = Some(self.signal.clone());
         self.accepted = true;
@@ -796,10 +809,18 @@ impl Drop for WorkspaceWorker {
 fn close_current(signal: &Mutex<Control>) -> Result<(), String> {
     let mut guard = signal.lock().map_err(|_| "Workspace signal unavailable")?;
     guard.stopping = true;
+    // The offered runtime is not active, but is still owned by this worker.
+    // Retire it synchronously and wake the bounded ack wait even if the
+    // consumer keeps its private offer alive.
+    let pending = guard.pending_activation.as_ref().map(|pending| {
+        let result = pending.signal.request_retirement();
+        pending.canceled.notify_one();
+        result
+    });
     if let Some(active) = guard.active.as_ref() {
         active.request_retirement()?;
     }
-    Ok(())
+    pending.unwrap_or(Ok(()))
 }
 async fn receive<T>(rx: oneshot::Receiver<Result<T, String>>) -> Result<T, String> {
     rx.await.map_err(|_| "Workspace worker unavailable")?
@@ -843,21 +864,54 @@ async fn publish_activation<S: Store>(
             return;
         }
     };
-    let (ack, accepted) = oneshot::channel();
-    let offer = ActivationOffer {
-        signal: next.clone(),
-        control: Arc::clone(signal),
-        ack: Some(ack),
-        accepted: false,
+    let canceled = Arc::new(Notify::new());
+    let registered = signal
+        .lock()
+        .map(|mut control| {
+            if control.stopping || control.active.is_some() || control.pending_activation.is_some() {
+                return false;
+            }
+            control.pending_activation = Some(PendingActivation {
+                signal: next.clone(),
+                canceled: Arc::clone(&canceled),
+            });
+            true
+        })
+        .unwrap_or(false);
+    let consumed = if registered {
+        let (ack, accepted) = oneshot::channel();
+        let offer = ActivationOffer {
+            signal: next.clone(),
+            control: Arc::clone(signal),
+            ack: Some(ack),
+            accepted: false,
+        };
+        let _ = reply.send(Ok(offer));
+
+        // A terminal notification can only originate from the pending
+        // slot. Acceptance clears that slot under the same control mutex.
+        tokio::select! {
+            biased;
+            _ = canceled.notified() => false,
+            result = await_activation_ack(accepted, std::time::Duration::from_secs(5)) => result,
+        }
+    } else {
+        let _ = reply.send(Err("Workspace activation unavailable".into()));
+        false
     };
-    let _ = reply.send(Ok(offer));
 
     // Only a consumed offer may publish authority.
-    if !await_activation_ack(accepted, std::time::Duration::from_secs(5)).await {
+    if !consumed {
         let _ = next.request_retirement();
         if host.retire(&next.session).await.is_ok() {
             *active = None;
             if let Ok(mut current) = signal.lock() {
+                if current.pending_activation.as_ref().is_some_and(|pending| {
+                    pending.signal.session == next.session
+                        && Arc::ptr_eq(&pending.signal.gate, &next.gate)
+                }) {
+                    current.pending_activation = None;
+                }
                 // A failed offer must never erase an unrelated session.
                 if current.active.as_ref().is_some_and(|current| {
                     current.session == next.session && Arc::ptr_eq(&current.gate, &next.gate)
@@ -1110,13 +1164,18 @@ IFS= read -r line
         let old = offer.signal.clone();
         assert!(worker.current_signal().unwrap().is_none());
         close_current(&worker.signal).unwrap();
+        assert!(old.gate().ensure_running().is_err());
+        assert!(worker.current_signal().is_err());
+        // Keep the raw offer alive through stop. The worker must not wait
+        // for its five-second acknowledgment deadline or for offer Drop.
+        tokio::time::timeout(Duration::from_secs(2), worker.stop())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             offer.accept(&worker.client).err().unwrap(),
             "Workspace activation unavailable"
         );
-        assert!(old.gate().ensure_running().is_err());
-        assert!(worker.current_signal().is_err());
-        worker.stop().await.unwrap();
     }
 
     #[tokio::test]
