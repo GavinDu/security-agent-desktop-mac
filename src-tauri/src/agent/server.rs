@@ -953,6 +953,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn actual_listener_retirement_drains_inflight_chat_without_disclosure() {
+        use crate::agent::local_model::LocalModelProvider;
+        use tokio::sync::Notify;
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move |Json(_): Json<Value>| {
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Json(json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"LIVE_RETIRED_CANARY"}}]}))
+                    }
+                }
+            }),
+        );
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(address) = upstream.local_addr().unwrap() else {
+            panic!("IPv4 fixture required");
+        };
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(upstream, fake).await.unwrap();
+        });
+        let state = AgentState::new_with_local_model(
+            "live-retirement-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+            Some(LocalModelProvider::for_test(address)),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let actual = listener.local_addr().unwrap();
+        let runner = tokio::spawn(serve(listener, Arc::clone(&state)));
+        // Use the configured authority on a test-only ephemeral TCP port.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let pending = tokio::spawn(async move {
+            let response = client
+                .post(format!("http://{actual}/chat"))
+                .header("host", "127.0.0.1:8080")
+                .bearer_auth("live-retirement-fixture")
+                .header("content-type", "application/json")
+                .body(r#"{"message":"question"}"#)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let bytes = response.bytes().await.unwrap();
+            (status, bytes)
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        state.begin_shutdown();
+        release.notify_one();
+        let (status, bytes) = tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, 503);
+        assert!(!String::from_utf8_lossy(&bytes).contains("LIVE_RETIRED_CANARY"));
+        tokio::time::timeout(Duration::from_secs(5), runner)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
     async fn local_model_chat_obeys_auth_and_never_relays_tunnel_prompts() {
         use crate::agent::local_model::LocalModelProvider;
         use std::sync::atomic::{AtomicUsize, Ordering};
