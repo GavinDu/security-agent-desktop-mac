@@ -2,8 +2,11 @@
 //! allows only the first trusted document lifetime in a process. A reload or
 //! replacement closes native file admission until a fresh process starts.
 use super::{native_session::NativeFileSession, registry::ToolRegistry};
-use crate::navigation::trusted_main_document;
-use std::sync::{Arc, Mutex};
+use crate::{
+    agent::{AgentState, LegacySettingsDrain},
+    navigation::trusted_main_document,
+};
+use std::sync::{Arc, Mutex, Weak};
 use tauri::{webview::PageLoadEvent, Url};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +21,30 @@ enum Phase {
 pub(crate) struct NativeFileHost {
     phase: Mutex<Phase>,
     session: Arc<NativeFileSession>,
+    registry: Weak<ToolRegistry>,
+}
+
+/// Proof of terminal closure of the exact first-document file host and
+/// the original legacy settings/approval-dispatch drain. Not proof of
+/// destruction of WKWebView or delivery of ordinary IPC/socket responses.
+#[allow(dead_code)]
+pub(crate) struct LegacyNativeDrain {
+    settings: LegacySettingsDrain,
+    host: Weak<NativeFileHost>,
+}
+
+#[allow(dead_code)]
+impl LegacyNativeDrain {
+    pub(crate) fn ensure_for(
+        &self,
+        host: &Arc<NativeFileHost>,
+        state: &Arc<AgentState>,
+    ) -> Result<(), String> {
+        if !self.host.ptr_eq(&Arc::downgrade(host)) {
+            return Err("Legacy document retirement identity changed".into());
+        }
+        self.settings.ensure_for(state)
+    }
 }
 
 impl NativeFileHost {
@@ -26,6 +53,7 @@ impl NativeFileHost {
     pub(crate) fn new(registry: Arc<ToolRegistry>) -> Self {
         Self {
             phase: Mutex::new(Phase::Initial),
+            registry: Arc::downgrade(&registry),
             session: Arc::new(NativeFileSession::new(registry)),
         }
     }
@@ -98,6 +126,42 @@ impl NativeFileHost {
         result
     }
 
+    /// Trusted Rust-only transition prerequisite, never an IPC command.
+    /// Reject a mismatched host before retiring anything. The old authority
+    /// and document close synchronously even if the waiter is never polled.
+    #[allow(dead_code)]
+    pub(crate) fn retire_legacy<'a>(
+        self: &Arc<Self>,
+        state: &'a Arc<AgentState>,
+    ) -> Result<impl std::future::Future<Output = Result<LegacyNativeDrain, String>> + 'a, String>
+    {
+        if !self.registry.ptr_eq(&Arc::downgrade(&state.registry)) {
+            return Err("Legacy document registry identity changed".into());
+        }
+        // Commit terminal agent intent before waiting for any synchronous
+        // document handoff. No document mutex survives into the drain.
+        let drain = state.retire_settings_writes();
+        self.close_checked()?;
+        let host = Arc::downgrade(self);
+        Ok(async move {
+            let settings = drain.await?;
+            Ok(LegacyNativeDrain { settings, host })
+        })
+    }
+
+    fn close_checked(&self) -> Result<(), String> {
+        match self.phase.lock() {
+            Ok(mut phase) => {
+                *phase = Phase::Closed;
+                self.session.close()
+            }
+            Err(_) => {
+                let _ = self.session.close();
+                Err("Document unavailable".into())
+            }
+        }
+    }
+
     pub(crate) fn close(&self) {
         if let Ok(mut phase) = self.phase.lock() {
             self.close_locked(&mut phase);
@@ -147,6 +211,95 @@ mod tests {
 
     fn document() -> Url {
         Url::parse("tauri://localhost/index.html").unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn legacy_document_drain_is_terminal_exact_and_cancel_safe() {
+        use crate::settings::AgentSettings;
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+            time::Duration,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("canary.txt");
+        std::fs::write(&path, "retirement canary").unwrap();
+        let state = AgentState::new(
+            "legacy-document-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings {
+                allowed_roots: vec![root.path().to_string_lossy().into_owned()],
+                ..AgentSettings::default()
+            },
+        )
+        .unwrap();
+        let other = AgentState::new(
+            "other-document-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let host = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let unrelated_host = Arc::new(NativeFileHost::new(Arc::clone(&other.registry)));
+        let url = document();
+        for document_host in [&host, &unrelated_host] {
+            assert!(document_host.on_navigation(&url));
+            document_host.on_page_load("main", &url, PageLoadEvent::Started);
+            document_host.on_page_load("main", &url, PageLoadEvent::Finished);
+            assert!(document_host.active().is_some());
+        }
+        assert!(host.retire_legacy(&other).is_err());
+        assert!(unrelated_host.retire_legacy(&state).is_err());
+        assert!(state.ensure_running().is_ok());
+        assert!(other.ensure_running().is_ok());
+        assert!(host.active().is_some());
+        assert!(unrelated_host.active().is_some());
+
+        let session = host.active().unwrap();
+        let call = ToolCall {
+            name: "filesystem__read_file".into(),
+            arguments: serde_json::json!({"path": path}),
+        };
+        let ticket = session.prepare("main", true, call.clone()).await.unwrap();
+        let epoch = state.gate.current_epoch().unwrap();
+        let admitted = state.gate.try_owned_dispatch_for_epoch(epoch).unwrap();
+
+        // Constructing and dropping an unpolled wait is already terminal.
+        drop(host.retire_legacy(&state).unwrap());
+        assert!(host.active().is_none());
+        assert!(state.ensure_running().is_err());
+        assert!(session.prepare("main", true, call).await.is_err());
+        let request = Request::builder()
+            .method("POST")
+            .uri("security-agent-file://localhost/redeem")
+            .header("Origin", "tauri://localhost")
+            .header("Content-Type", "text/plain")
+            .body(ticket.to_string().into_bytes())
+            .unwrap();
+        session.redeem("main", true, &request, |reply| {
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        });
+
+        let mut waiting = Box::pin(host.retire_legacy(&state).unwrap());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Pending));
+        drop(waiting);
+        let mut retry = Box::pin(host.retire_legacy(&state).unwrap());
+        assert!(matches!(retry.as_mut().poll(&mut cx), Poll::Pending));
+        drop(admitted);
+        let receipt = tokio::time::timeout(Duration::from_secs(2), retry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(receipt.ensure_for(&host, &state).is_ok());
+        assert!(receipt.ensure_for(&host, &other).is_err());
+        assert!(receipt.ensure_for(&unrelated_host, &state).is_err());
+        let same_registry = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        assert!(receipt.ensure_for(&same_registry, &state).is_err());
+        assert!(host.active().is_none());
+        assert!(other.ensure_running().is_ok());
+        assert!(unrelated_host.active().is_some());
     }
 
     #[tokio::test(flavor = "current_thread")]
