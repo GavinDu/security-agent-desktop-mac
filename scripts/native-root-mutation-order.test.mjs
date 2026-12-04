@@ -58,8 +58,9 @@ test('accepted root commit is moved off the Tokio executor, retaining the CAS gu
   assert.match(native, /persist_root_grants\(&mut settings, &state\.registry, resolved, persist\)\?/);
   assert.match(native, /revision\.advance\(\);\s*Ok::<\(\), String>\(\(\)\)/);
   assert.doesNotMatch(native, /let mut settings = state\.settings\.lock\(\)\.await/);
-  assert.match(source, /let mut readback = tokio::spawn\(async move \{/);
-  assert.match(source, /readback must await the accepted commit/);
+  assert.match(source, /read_agent_settings_with_timeout\(&state, Duration::from_millis\(75\)\)/);
+  assert.match(source, /assert!\(matches!\(readback, Err\(error\) if error == SETTINGS_READBACK_UNKNOWN\)\)/);
+  assert.match(source, /release_tx.send\(\(\)\).unwrap\(\);\s*let snapshot = read_agent_settings_with_timeout/);
 });
 
 test('fair root writer intent queues after validated CAS before accepted blocking publication (#177)', () => {
