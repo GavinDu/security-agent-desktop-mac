@@ -108,14 +108,16 @@ enum ListenerLifecycle {
 }
 
 /// Unique supervisor ownership. A dropped task is not a graceful drain.
-pub(crate) struct ListenerSupervisor {
+struct ListenerSupervisor {
     state: Arc<AgentState>,
 }
 
 impl ListenerSupervisor {
-    pub(crate) fn finish(self) {
+    fn finish(self) {
         if *self.state.listener_shutdown.borrow() {
-            self.state.listener_lifecycle.send_replace(ListenerLifecycle::Drained);
+            self.state
+                .listener_lifecycle
+                .send_replace(ListenerLifecycle::Drained);
         }
     }
 }
@@ -250,7 +252,7 @@ impl AgentState {
 
     // Synchronous claim, before spawning or polling the supervisor future.
     // A canceled or completed supervisor can never be restarted on this state.
-    pub(crate) fn claim_listener(self: &Arc<Self>) -> Result<ListenerSupervisor, String> {
+    fn claim_listener(self: &Arc<Self>) -> Result<ListenerSupervisor, String> {
         let claimed = self.listener_lifecycle.send_if_modified(|lifecycle| {
             if *lifecycle != ListenerLifecycle::Unclaimed {
                 return false;
