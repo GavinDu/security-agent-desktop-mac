@@ -67,3 +67,20 @@ export class RootSnapshotCoordinator {
     this.generation++; // reject any refresh begun while mutating
   }
 }
+
+/** Bound the UI wait without implying that accepted native work was canceled. */
+export async function withReadbackDeadline<T>(
+  readback: Promise<T>, timeoutMs = 3000,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      readback,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Directory permissions pending or unknown')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}

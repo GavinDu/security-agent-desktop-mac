@@ -30,7 +30,23 @@ pub async fn get_agent_settings(
     read_agent_settings(&state).await
 }
 
+const SETTINGS_READBACK_TIMEOUT: Duration = Duration::from_secs(2);
+const SETTINGS_READBACK_UNKNOWN: &str = "Directory permissions pending or unknown";
+
 async fn read_agent_settings(state: &AgentState) -> Result<AgentSettingsSnapshot, String> {
+    read_agent_settings_with_timeout(state, SETTINGS_READBACK_TIMEOUT).await
+}
+
+async fn read_agent_settings_with_timeout(
+    state: &AgentState,
+    max_wait: Duration,
+) -> Result<AgentSettingsSnapshot, String> {
+    tokio::time::timeout(max_wait, read_agent_settings_snapshot(state))
+        .await
+        .map_err(|_| SETTINGS_READBACK_UNKNOWN.to_owned())?
+}
+
+async fn read_agent_settings_snapshot(state: &AgentState) -> Result<AgentSettingsSnapshot, String> {
     state.ensure_running()?;
     let epoch = state.gate.current_epoch()?;
     // The same mutex protects root mutations AND their revision. Taking it
@@ -1216,25 +1232,14 @@ mod tests {
         assert!(request.await.unwrap_err().is_cancelled());
         // Publication has been ACCEPTED. Losing the caller's acknowledgement
         // cannot abort it or release the revision gate before durable publish.
-        let readback_state = state.clone();
-        let mut readback = tokio::spawn(async move {
-            let revision = readback_state.root_mutations.lock().await.token();
-            let roots = readback_state.settings.lock().await.allowed_roots.clone();
-            (revision, roots)
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(75), &mut readback)
-                .await
-                .is_err(),
-            "authoritative readback must await the accepted commit"
-        );
+        let readback = read_agent_settings_with_timeout(&state, Duration::from_millis(75)).await;
+        assert!(matches!(readback, Err(error) if error == SETTINGS_READBACK_UNKNOWN));
         release_tx.send(()).unwrap();
-        let (revision, roots) = tokio::time::timeout(Duration::from_secs(3), readback)
+        let snapshot = read_agent_settings_with_timeout(&state, Duration::from_secs(3))
             .await
-            .unwrap()
             .unwrap();
-        assert_ne!(revision, old_revision);
-        assert_eq!(roots.len(), 1);
+        assert_ne!(snapshot.root_revision, old_revision);
+        assert_eq!(snapshot.settings.allowed_roots.len(), 1);
         assert_eq!(
             state
                 .registry
