@@ -9,7 +9,7 @@ const load = async path => {
   }}).outputText;
   return import('data:text/javascript;charset=utf-8,' + encodeURIComponent(js));
 };
-const { mountWorkspaceApprovalPanel } = await load('webview/pages/workspace-approval-panel.ts');
+const { mountWorkspaceApprovalPanel, mountWorkspaceWakeHints } = await load('webview/pages/workspace-approval-panel.ts');
 const { WorkspaceApprovalReview, WorkspaceApprovalSnapshot } = await load('webview/bridges/approval-inbox.ts');
 const ticket = '00000000-0000-4000-8000-000000000001';
 const token = '00000000-0000-4000-8000-000000000002';
@@ -182,10 +182,68 @@ test('wake hint during an outstanding read survives its response', async () => {
   assert.equal(f.nodes.allow.disabled, true);
 });
 
-test('production event listener ignores payload and unregisters after document disposal', async () => {
+test('production mounts exactly one workspace event listener with unit hint forwarding', async () => {
   const app = await readFile('webview/pages/app.ts', 'utf8');
-  assert.match(app, /listen\('security-agent:\/\/workspace-approval', \(\) =>/);
-  assert.match(app, /if \(!workspaceListenerDisposed\) workspacePanel\.wakeHint\(\)/);
-  assert.match(app, /if \(workspaceListenerDisposed\) unlisten\(\)/);
-  assert.match(app, /unlistenWorkspace\?\.\(\)/);
+  assert.equal((app.match(/mountWorkspaceWakeHints\(window,/g) ?? []).length, 1);
+  assert.match(app, /hint => listen\('security-agent:\/\/workspace-approval', hint\)/);
+  assert.match(app, /\(\) => workspacePanel\.wakeHint\(\)/);
+});
+
+test('listener lifecycle releases early and late registration exactly once, ignores payload and post-disposal events', async () => {
+  for (const late of [false, true]) {
+    const host = new EventTarget();
+    let finish, callback, releases = 0, hints = 0;
+    const dispose = mountWorkspaceWakeHints(host, hint => {
+      callback = hint;
+      return new Promise(resolve => { finish = resolve; });
+    }, (...args) => { assert.deepEqual(args, []); hints++; });
+    if (!late) { finish(() => { releases++; }); await settle(); }
+    callback({ payload: { preview: 'must not pass through' } });
+    assert.equal(hints, 1);
+    host.dispatchEvent(new Event('pagehide'));
+    callback({ payload: 'late' });
+    if (late) { finish(() => { releases++; }); await settle(); }
+    dispose();
+    host.dispatchEvent(new Event('pagehide'));
+    assert.equal(hints, 1);
+    assert.equal(releases, 1);
+  }
+});
+
+test('registration failure and cleanup failure leave callback fence closed', async () => {
+  for (const register of [
+    () => { throw Error('sync registration failure'); },
+    async () => { throw Error('async registration failure'); },
+    async () => () => { throw Error('cleanup failure'); },
+    async () => () => Promise.reject(Error('async cleanup failure')),
+  ]) {
+    const host = new EventTarget();
+    let callback, hints = 0;
+    const dispose = mountWorkspaceWakeHints(host, hint => {
+      callback = hint;
+      return register();
+    }, () => { hints++; });
+    await settle();
+    dispose();
+    callback();
+    await settle();
+    assert.equal(hints, 0);
+  }
+});
+
+test('wake hint during an outstanding decision preserves pending acknowledgment and one-shot response', async () => {
+  let finish, calls = 0;
+  const f = fixture(read, () => { calls++; return new Promise(r => { finish = r; }); });
+  f.nodes.refresh.click(); await settle();
+  f.nodes.select.choose(a.id);
+  f.nodes.allow.click();
+  const pending = f.nodes.notice.textContent;
+  f.panel.wakeHint();
+  assert.equal(f.nodes.notice.textContent, pending);
+  assert.match(f.nodes.refresh.textContent, /check for updates/);
+  f.nodes.deny.click();
+  assert.equal(calls, 1);
+  finish(true); await settle();
+  assert.match(f.nodes.notice.textContent, /approved once/);
+  assert.match(f.nodes.refresh.textContent, /check for updates/);
 });

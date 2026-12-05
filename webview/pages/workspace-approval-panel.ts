@@ -195,3 +195,39 @@ export function mountWorkspaceApprovalPanel(
     },
   };
 }
+
+/** Own exactly one notification listener for this document. A delayed
+ * registration must be disposed too; callbacks after disposal are inert.
+ * No payload is exposed to the panel and manual refresh is always available. */
+export function mountWorkspaceWakeHints(
+  host: Pick<Window, 'addEventListener' | 'removeEventListener'>,
+  register: (hint: () => void) => Promise<() => void>,
+  onHint: () => void,
+): () => void {
+  let disposed = false;
+  let unlisten: (() => void) | undefined;
+  const release = (stop: () => void): void => {
+    // Cleanup failure cannot restore the already closed callback fence.
+    try { void Promise.resolve(stop()).catch(() => {}); } catch { /* best effort */ }
+  };
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    host.removeEventListener('pagehide', dispose);
+    const stop = unlisten;
+    unlisten = undefined;
+    if (stop) release(stop);
+  };
+  host.addEventListener('pagehide', dispose, { once: true });
+  void (async () => {
+    try {
+      const stop = await register(() => { if (!disposed) onHint(); });
+      if (disposed) release(stop);
+      else unlisten = stop;
+    } catch {
+      // Failed registration never disables the explicit refresh control.
+      dispose();
+    }
+  })();
+  return dispose;
+}
