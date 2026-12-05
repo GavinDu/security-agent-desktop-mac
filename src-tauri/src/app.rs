@@ -184,12 +184,18 @@ pub fn run() {
             crate::activation::install(app.handle()).map_err(std::io::Error::other)?;
 
             let mut approvals = state.gate.subscribe();
+            let approval_gate = Arc::clone(&state.gate);
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     match approvals.recv().await {
                         Ok(event) => {
-                            let _ = handle.emit_to("main", "security-agent://tool-approval", event);
+                            // Tauri may queue delivery after this callback.
+                            // Only a metadata-free wakeup crosses that boundary.
+                            let _ = approval_gate.publish_pending_wakeup(&event.id, || {
+                                let _ =
+                                    handle.emit_to("main", "security-agent://tool-approval", ());
+                            });
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

@@ -77,10 +77,14 @@ test('each privileged Tauri command checks caller window identity and URL before
   }
 });
 
-test('tool approval previews are emitted only to the trusted main window', async () => {
+test('tool approval events carry only a metadata-free main-window wakeup', async () => {
   const source = await readFile('src-tauri/src/app.rs', 'utf8');
-  assert.match(source, /handle\.emit_to\(\s*"main",\s*"security-agent:\/\/tool-approval",\s*event\)/);
+  const ui = await readFile('webview/pages/approval-inbox.ts', 'utf8');
+  assert.match(source, /approval_gate\.publish_pending_wakeup\(&event\.id, \|\| \{[\s\S]*?handle\.emit_to\(\s*"main",\s*"security-agent:\/\/tool-approval",\s*\(\)\)/);
   assert.doesNotMatch(source, /handle\.emit\(\s*"security-agent:\/\/tool-approval"/);
+  assert.doesNotMatch(source, /handle\.emit_to\(\s*"main",\s*"security-agent:\/\/tool-approval",\s*event\b/);
+  assert.match(ui, /listen\('security-agent:\/\/tool-approval', \(\) => \{/);
+  assert.match(ui, /invoke<unknown>\('list_pending_approvals'\)/);
 });
 
 test('CLI settings audit sees default-deny and redacts granted paths', async () => {
