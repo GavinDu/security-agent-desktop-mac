@@ -2362,6 +2362,23 @@ IFS= read -r line
             .is_err());
         let fresh = worker.approval_lease(&second).unwrap();
         fresh.publish_wakeup(|| ()).unwrap();
+        // Isolate the poisoned control from the live worker so cleanup
+        // still runs through its ordinary terminal lifecycle.
+        let mut poisoned = fresh.clone();
+        poisoned.client.signal = Arc::new(Mutex::new(Control {
+            active: Some(second.clone()),
+            ..Control::default()
+        }));
+        let control = Arc::clone(&poisoned.client.signal);
+        assert!(std::thread::spawn(move || {
+            let _guard = control.lock().unwrap();
+            panic!("poison fixture");
+        })
+        .join()
+        .is_err());
+        assert!(poisoned
+            .publish_wakeup(|| panic!("poisoned hint published"))
+            .is_err());
         worker.stop().await.unwrap();
         assert!(fresh
             .publish_wakeup(|| panic!("stopped hint published"))
