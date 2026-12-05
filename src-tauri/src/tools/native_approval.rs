@@ -401,6 +401,11 @@ mod tests {
             .unwrap());
         assert!(ask.await.unwrap().is_ok());
         assert!(!wakeups.wait_hint().await.unwrap());
+        selected.gate().rotate_after_dispatch().await.unwrap();
+        assert!(wakeups
+            .publish_native_wakeup(&document, || panic!("rotated workspace woke"))
+            .is_err());
+        let mut wakeups = client.approval_lease(&selected).unwrap().subscribe().unwrap();
         let (next_id, next_ask) = pending(&selected.gate()).await;
         assert!(wakeups.wait_hint().await.unwrap());
         let next_ticket = tickets.prepare(&document, &client).unwrap();
