@@ -298,7 +298,10 @@ impl WorkspaceApprovalSubscription {
     /// Forward only a unit-like refresh hint, not the received event or a
     /// cloned pending snapshot. Lag and idle timeout can safely refresh.
     /// The bounded callback must not await, enqueue metadata or re-enter.
-    pub(crate) async fn next_wakeup<T>(&mut self, publish: impl FnOnce() -> T) -> Result<T, String> {
+    pub(crate) async fn next_wakeup<T>(
+        &mut self,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, String> {
         self.lease.ensure_current()?;
         match tokio::time::timeout(std::time::Duration::from_secs(5), self.events.recv()).await {
             Ok(Err(broadcast::error::RecvError::Closed)) => {
