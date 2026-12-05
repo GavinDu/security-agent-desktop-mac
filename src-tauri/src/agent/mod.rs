@@ -96,6 +96,60 @@ pub struct AgentState {
     pub settings: Mutex<AgentSettings>,
     listener_error: RwLock<Option<String>>,
     listener_shutdown: watch::Sender<bool>,
+    listener_lifecycle: watch::Sender<ListenerLifecycle>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListenerLifecycle {
+    Unclaimed,
+    Running,
+    Drained,
+    Unconfirmed,
+}
+
+/// Unique supervisor ownership. A dropped task is not a graceful drain.
+struct ListenerSupervisor {
+    state: Arc<AgentState>,
+}
+
+impl ListenerSupervisor {
+    fn finish(self) {
+        if *self.state.listener_shutdown.borrow() {
+            self.state
+                .listener_lifecycle
+                .send_replace(ListenerLifecycle::Drained);
+        }
+    }
+}
+
+impl Drop for ListenerSupervisor {
+    fn drop(&mut self) {
+        self.state.listener_lifecycle.send_if_modified(|lifecycle| {
+            if *lifecycle == ListenerLifecycle::Running {
+                *lifecycle = ListenerLifecycle::Unconfirmed;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// Narrow proof of the exact production supervisor's graceful termination.
+/// Does not certify unrelated listeners or recall already handed-off bytes.
+#[allow(dead_code)]
+pub(crate) struct LegacyListenerDrain {
+    state: std::sync::Weak<AgentState>,
+}
+
+#[allow(dead_code)]
+impl LegacyListenerDrain {
+    pub(crate) fn ensure_for(&self, state: &Arc<AgentState>) -> Result<(), String> {
+        if !self.state.ptr_eq(&Arc::downgrade(state)) {
+            return Err("Legacy listener retirement identity changed".into());
+        }
+        Ok(())
+    }
 }
 
 /// Narrow proof that the exact legacy approval dispatch authority has
@@ -176,6 +230,7 @@ impl AgentState {
             settings: Mutex::new(settings),
             listener_error: RwLock::new(None),
             listener_shutdown: watch::channel(false).0,
+            listener_lifecycle: watch::channel(ListenerLifecycle::Unclaimed).0,
         }))
     }
 
@@ -193,6 +248,46 @@ impl AgentState {
     pub(crate) async fn wait_listener_shutdown(&self) {
         let mut shutdown = self.listener_shutdown.subscribe();
         let _ = shutdown.wait_for(|retired| *retired).await;
+    }
+
+    // Synchronous claim, before spawning or polling the supervisor future.
+    // A canceled or completed supervisor can never be restarted on this state.
+    fn claim_listener(self: &Arc<Self>) -> Result<ListenerSupervisor, String> {
+        let claimed = self.listener_lifecycle.send_if_modified(|lifecycle| {
+            if *lifecycle != ListenerLifecycle::Unclaimed {
+                return false;
+            }
+            *lifecycle = ListenerLifecycle::Running;
+            true
+        });
+        if !claimed {
+            return Err("Legacy listener supervisor already claimed".into());
+        }
+        Ok(ListenerSupervisor {
+            state: Arc::clone(self),
+        })
+    }
+
+    /// Wait only after terminal intent; a canceled waiter does not cancel
+    /// the owner. An unclaimed or aborted supervisor cannot mint proof.
+    #[allow(dead_code)]
+    pub(crate) async fn wait_legacy_listener_drain(
+        self: &Arc<Self>,
+    ) -> Result<LegacyListenerDrain, String> {
+        if !*self.listener_shutdown.borrow() {
+            return Err("Legacy listener retirement required".into());
+        }
+        let mut lifecycle = self.listener_lifecycle.subscribe();
+        let result = *lifecycle
+            .wait_for(|status| *status != ListenerLifecycle::Running)
+            .await
+            .map_err(|_| "Legacy listener retirement unconfirmed")?;
+        if result != ListenerLifecycle::Drained {
+            return Err("Legacy listener retirement unconfirmed".into());
+        }
+        Ok(LegacyListenerDrain {
+            state: Arc::downgrade(self),
+        })
     }
 
     /// Trusted Rust-only prerequisite for a future account transition.
