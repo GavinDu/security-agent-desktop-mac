@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 const source = readFileSync('src-tauri/src/agent/server.rs', 'utf8');
 
 test('both retry-path listener logs use fixed error classes rather than OS error text', () => {
-  const block = source.match(/async fn serve_with_retry_interval\([\s\S]*?\/\/\/ ConnectInfo/s)?.[0];
+  const block = source.match(/async fn run_listener_loop\([\s\S]*?\/\/\/ ConnectInfo/s)?.[0];
   assert.ok(block, 'retry path and trusted TCP source comment must exist');
   assert.equal((block.match(/safe_listener_log_reason\(error\.kind\(\)\)/g) ?? []).length, 2);
   assert.match(block, /eprintln!\(\s*"Local agent listener stopped unexpectedly: \{\}"/);
