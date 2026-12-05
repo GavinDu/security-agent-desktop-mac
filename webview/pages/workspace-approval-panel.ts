@@ -24,7 +24,7 @@ export function mountWorkspaceApprovalPanel(
     schedule: (fn, ms) => host.setTimeout(fn, ms),
     cancel: id => host.clearTimeout(id),
   },
-): { invalidate(): void; dispose(): void } {
+): { invalidate(): void; dispose(): void; wakeHint(): void } {
   const select = doc.getElementById('workspace-approval-select') as HTMLSelectElement;
   const refresh = doc.getElementById('workspace-approval-refresh') as HTMLButtonElement;
   const notice = doc.getElementById('workspace-approval-notice')!;
@@ -35,10 +35,17 @@ export function mountWorkspaceApprovalPanel(
   let phase: 'idle' | 'read' | 'review' | 'decision' = 'idle';
   let generation = 0;
   let disposed = false;
+  let refreshSuggested = false;
   let timer: number | undefined;
   let start = 0;
   let wall = 0;
   let budget = 0;
+
+  function renderRefreshLabel(): void {
+    refresh.textContent = refreshSuggested
+      ? 'Refresh workspace approvals (check for updates)'
+      : 'Refresh workspace approvals';
+  }
 
   function render(): void {
     const entries = !disposed && phase === 'review' ? review.entries : [];
@@ -54,6 +61,7 @@ export function mountWorkspaceApprovalPanel(
     select.value = current?.id ?? '';
     select.disabled = disposed || phase !== 'review' || !entries.length;
     refresh.disabled = disposed || review.busy;
+    renderRefreshLabel();
     allow.disabled = deny.disabled = disposed || !current || review.busy;
     preview.textContent = current ? current.tool + ': ' + current.preview : '';
   }
@@ -105,6 +113,7 @@ export function mountWorkspaceApprovalPanel(
 
   async function read(): Promise<void> {
     if (disposed || review.busy || doc.hidden) return;
+    refreshSuggested = false;
     invalidate();
     const epoch = generation;
     const origin = clock.now();
@@ -164,6 +173,7 @@ export function mountWorkspaceApprovalPanel(
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    refreshSuggested = false;
     listeners.abort();
     clearTimer();
     generation += 1;
@@ -174,5 +184,14 @@ export function mountWorkspaceApprovalPanel(
   }
   host.addEventListener('pagehide', dispose, opts);
   render();
-  return { invalidate: () => { if (!disposed) invalidate(); }, dispose };
+  return {
+    invalidate: () => { if (!disposed) invalidate(); },
+    dispose,
+    // A wakeup is only a hint. Do not fetch, select, invalidate or decide.
+    wakeHint: () => {
+      if (disposed) return;
+      refreshSuggested = true;
+      renderRefreshLabel();
+    },
+  };
 }
