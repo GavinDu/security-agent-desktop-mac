@@ -91,6 +91,7 @@ struct PendingActivation {
 struct LegacyActivationBinding {
     host: Weak<NativeFileHost>,
     state: Weak<AgentState>,
+    released: bool,
 }
 
 #[derive(Default)]
@@ -108,7 +109,7 @@ impl Control {
     fn legacy_activation_blocked(&self) -> bool {
         #[cfg(any(target_os = "macos", test))]
         {
-            self.legacy_binding.is_some()
+            self.legacy_binding.as_ref().is_some_and(|binding| !binding.released)
         }
         #[cfg(not(any(target_os = "macos", test)))]
         {
@@ -123,6 +124,8 @@ impl Control {
 pub(crate) struct WorkspaceClient {
     tx: mpsc::WeakSender<Command>,
     signal: Arc<Mutex<Control>>,
+    #[cfg(any(target_os = "macos", test))]
+    selection: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A buffered reply is not trusted acceptance. Until this move-only offer
@@ -445,6 +448,19 @@ impl WorkspaceHost {
         Ok(worker.client.clone())
     }
 
+    /// Trusted native host entrypoint; never exposed directly to WebView
+    /// or HTTP. The lifecycle owner is not locked while storage/drain awaits.
+    pub(crate) async fn select_initial_account(
+        &self,
+        target: AccountId,
+        old_host: &Arc<NativeFileHost>,
+        old_state: &Arc<AgentState>,
+    ) -> Result<SessionSignal, String> {
+        self.client()?
+            .select_initial_account(target, old_host, old_state)
+            .await
+    }
+
     pub(crate) fn take_for_shutdown(&self) -> Option<WorkspaceWorker> {
         let mut slot = self
             .worker
@@ -480,6 +496,7 @@ impl WorkspaceWorker {
                 legacy_binding: Some(LegacyActivationBinding {
                     host: Arc::downgrade(old_host),
                     state: Arc::downgrade(old_state),
+                    released: false,
                 }),
                 ..Control::default()
             },
@@ -528,6 +545,8 @@ impl WorkspaceWorker {
         let client = WorkspaceClient {
             tx: tx.downgrade(),
             signal,
+            #[cfg(any(target_os = "macos", test))]
+            selection: Arc::new(tokio::sync::Mutex::new(())),
         };
         Ok(Self {
             tx,
@@ -560,15 +579,15 @@ impl WorkspaceClient {
 
     // Validate before retiring anything and again before clearing admission.
     #[cfg(any(target_os = "macos", test))]
-    fn ensure_legacy_binding(
+    fn legacy_selection_needs_drain(
         control: &Control,
         old_host: &Arc<NativeFileHost>,
         old_state: &Arc<AgentState>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if control.stopping || control.active.is_some() || control.pending_activation.is_some() {
             return Err("Workspace activation unavailable".into());
         }
-        control
+        let binding = control
             .legacy_binding
             .as_ref()
             .filter(|binding| {
@@ -576,7 +595,57 @@ impl WorkspaceClient {
                     && binding.state.ptr_eq(&Arc::downgrade(old_state))
             })
             .ok_or("Legacy workspace retirement identity changed")?;
+        Ok(!binding.released)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn ensure_legacy_binding(
+        control: &Control,
+        old_host: &Arc<NativeFileHost>,
+        old_state: &Arc<AgentState>,
+    ) -> Result<(), String> {
+        if !Self::legacy_selection_needs_drain(control, old_host, old_state)? {
+            return Err("Legacy workspace already retired".into());
+        }
         Ok(())
+    }
+
+    /// Explicit trusted initial choice. Validate enrollment before retiring
+    /// any legacy authority. One selection at a time; canceling the caller
+    /// drops admission, but never reopens an already retired incarnation.
+    #[cfg(any(target_os = "macos", test))]
+    async fn select_initial_account(
+        &self,
+        target: AccountId,
+        old_host: &Arc<NativeFileHost>,
+        old_state: &Arc<AgentState>,
+    ) -> Result<SessionSignal, String> {
+        let _selection = self
+            .selection
+            .try_lock()
+            .map_err(|_| "Workspace selection busy")?;
+        {
+            let control = self
+                .signal
+                .lock()
+                .map_err(|_| "Workspace signal unavailable")?;
+            Self::legacy_selection_needs_drain(&control, old_host, old_state)?;
+        }
+        if !self.accounts().await?.contains(&target) {
+            return Err("Workspace account unavailable".into());
+        }
+        let needs_drain = {
+            let control = self
+                .signal
+                .lock()
+                .map_err(|_| "Workspace signal unavailable")?;
+            Self::legacy_selection_needs_drain(&control, old_host, old_state)?
+        };
+        if needs_drain {
+            self.retire_legacy_and_release_activation(old_host, old_state)?
+                .await?;
+        }
+        self.activate(target).await
     }
 
     // Trusted orchestration only; neither receipt is sufficient alone.
@@ -620,7 +689,12 @@ impl WorkspaceClient {
             .lock()
             .map_err(|_| "Workspace signal unavailable")?;
         Self::ensure_legacy_binding(&control, old_host, old_state)?;
-        control.legacy_binding = None;
+        // Retain weak origin identity for cancellation-safe selection retry.
+        control
+            .legacy_binding
+            .as_mut()
+            .ok_or("Legacy workspace retirement identity changed")?
+            .released = true;
         Ok(())
     }
 
@@ -1424,6 +1498,93 @@ IFS= read -r line
         worker.stop().await.unwrap();
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn trusted_host_selects_enrolled_account_after_both_drains() {
+        use crate::settings::AgentSettings;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AgentState::new(
+            "trusted-selection-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let host = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let wrong_host = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let worker = WorkspaceWorker::start_legacy_bound(
+            dir.path().to_owned(),
+            Fixture::default(),
+            &host,
+            &state,
+        )
+        .await
+        .unwrap();
+        let account = worker.enroll().await.unwrap();
+        let client = worker.client.clone();
+        let workspace = WorkspaceHost::new(worker);
+        let supervisor = crate::agent::server::serve_with_retries(Arc::clone(&state));
+        assert!(workspace
+            .select_initial_account(AccountId::issue(), &host, &state)
+            .await
+            .is_err());
+        assert!(workspace
+            .select_initial_account(account, &wrong_host, &state)
+            .await
+            .is_err());
+        assert!(state.ensure_running().is_ok());
+        let selection = client.selection.try_lock().unwrap();
+        assert_eq!(
+            workspace
+                .select_initial_account(account, &host, &state)
+                .await
+                .err()
+                .unwrap(),
+            "Workspace selection busy"
+        );
+        drop(selection);
+
+        let mut waiting = Box::pin(workspace.select_initial_account(account, &host, &state));
+        tokio::select! {
+            _ = state.wait_listener_shutdown() => {}
+            _ = &mut waiting => panic!("Selection completed before listener drain"),
+        }
+        assert!(workspace
+            .select_initial_account(account, &host, &state)
+            .await
+            .is_err());
+        drop(waiting);
+        assert!(state.ensure_running().is_err());
+        assert!(client.current_signal().unwrap().is_none());
+        supervisor.await;
+        // Model cancellation after receipt release, before activation.
+        client
+            .retire_legacy_and_release_activation(&host, &state)
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(workspace
+            .select_initial_account(account, &wrong_host, &state)
+            .await
+            .is_err());
+        let selected = workspace
+            .select_initial_account(account, &host, &state)
+            .await
+            .unwrap();
+        assert!(selected.gate().ensure_running().is_ok());
+        assert!(client.confirm_activation(selected.clone()).is_ok());
+        assert!(workspace
+            .select_initial_account(account, &host, &state)
+            .await
+            .is_err());
+        let mut worker = workspace.take_for_shutdown().unwrap();
+        assert!(workspace
+            .select_initial_account(account, &host, &state)
+            .await
+            .is_err());
+        assert!(selected.gate().ensure_running().is_err());
+        worker.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn activation_ack_deadline_denies_late_send_and_preserves_ready_ack() {
         let (ack, accepted) = oneshot::channel();
@@ -1527,6 +1688,7 @@ IFS= read -r line
         let (tx, _rx) = mpsc::channel(CAPACITY);
         let saturated = WorkspaceClient {
             tx: tx.downgrade(),
+            selection: Arc::new(tokio::sync::Mutex::new(())),
             signal: Arc::new(Mutex::new(Control {
                 active: Some(first.clone()),
                 ..Control::default()
