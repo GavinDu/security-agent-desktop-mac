@@ -1,3 +1,4 @@
+import { listen } from '@tauri-apps/api/event';
 import { mountApprovalInbox } from './approval-inbox';
 import { mountWorkspaceApprovalPanel } from './workspace-approval-panel';
 import { createWorkspaceApprovalReview } from '../bridges/workspace-approval';
@@ -13,6 +14,20 @@ const el = (id: string): HTMLElement => {
   return element;
 };
 const workspacePanel = mountWorkspaceApprovalPanel(createWorkspaceApprovalReview());
+// The event is a unit hint, not an authoritative preview or decision.
+let workspaceListenerDisposed = false;
+let unlistenWorkspace: (() => void) | undefined;
+window.addEventListener('pagehide', () => {
+  workspaceListenerDisposed = true;
+  unlistenWorkspace?.();
+  unlistenWorkspace = undefined;
+}, { once: true });
+void listen('security-agent://workspace-approval', () => {
+  if (!workspaceListenerDisposed) workspacePanel.wakeHint();
+}).then(unlisten => {
+  if (workspaceListenerDisposed) unlisten();
+  else unlistenWorkspace = unlisten;
+}).catch(() => { /* explicit refresh remains available */ });
 const rootInput = el('rootPath') as HTMLInputElement;
 const grantRootButton = el('grantRoot') as HTMLButtonElement;
 const clearRootsButton = el('clearRoots') as HTMLButtonElement;

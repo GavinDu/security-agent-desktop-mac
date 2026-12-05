@@ -140,3 +140,49 @@ test('production mounts one dedicated owner without removing legacy inbox or exp
   assert.match(html,/id="approval-select"/);
   assert.doesNotMatch(panel,/innerHTML|setInterval|respond_approval|window\.LumoConnectors/);
 });
+
+
+test('workspace wake hints preserve selected review and never trigger an automatic read or decision', async () => {
+  let reads = 0, decisions = 0;
+  const f = fixture(signal => { reads++; return read(signal); }, async () => { decisions++; return true; });
+  const n = f.nodes;
+  f.panel.wakeHint();
+  assert.match(n.refresh.textContent, /update available/);
+  assert.equal(reads, 0);
+  n.refresh.click(); await settle();
+  assert.doesNotMatch(n.refresh.textContent, /update available/);
+  n.select.choose(a.id);
+  f.panel.wakeHint(); f.panel.wakeHint();
+  assert.equal(n.select.value, a.id);
+  assert.equal(n.text.textContent, 'local__read: <b>literal</b>');
+  assert.equal(n.allow.disabled, false);
+  assert.equal(reads, 1);
+  assert.equal(decisions, 0);
+  n.allow.click(); await settle();
+  assert.equal(decisions, 1);
+  assert.match(n.notice.textContent, /approved once/);
+  assert.match(n.refresh.textContent, /update available/);
+  f.host.dispatchEvent(new Event('pagehide'));
+  f.panel.wakeHint();
+  assert.doesNotMatch(n.refresh.textContent, /update available/);
+});
+
+test('wake hint during an outstanding read survives its response', async () => {
+  let finish, reads = 0;
+  const f = fixture(() => { reads++; return new Promise(r => { finish = r; }); });
+  f.nodes.refresh.click();
+  f.panel.wakeHint();
+  finish(await read(undefined)); await settle();
+  assert.equal(reads, 1);
+  assert.match(f.nodes.refresh.textContent, /update available/);
+  assert.equal(f.nodes.select.value, '');
+  assert.equal(f.nodes.allow.disabled, true);
+});
+
+test('production event listener ignores payload and unregisters after document disposal', async () => {
+  const app = await readFile('webview/pages/app.ts', 'utf8');
+  assert.match(app, /listen\('security-agent:\/\/workspace-approval', \(\) =>/);
+  assert.match(app, /if \(!workspaceListenerDisposed\) workspacePanel\.wakeHint\(\)/);
+  assert.match(app, /if \(workspaceListenerDisposed\) unlisten\(\)/);
+  assert.match(app, /unlistenWorkspace\?\.\(\)/);
+});
