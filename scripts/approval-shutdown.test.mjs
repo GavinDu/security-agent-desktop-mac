@@ -84,3 +84,18 @@ test('dormant workspace worker belongs only to trusted native lifecycle (#322)',
   const exit = app.slice(app.indexOf('if matches!(&event, tauri::RunEvent::Exit)'));
   assert.match(exit, /stop_workspace\(app\)/);
 });
+
+test('native workspace producer emits only a document-fenced unit hint (#423)', async () => {
+  const app = await readFile('src-tauri/src/app.rs', 'utf8');
+  const producer = app.slice(app.indexOf('async fn forward_workspace_approval_wakeups('), app.indexOf('pub fn run()'));
+  assert.match(producer, /app\.emit_to\("main", "security-agent:\/\/workspace-approval", \(\)\)/);
+  assert.equal((producer.match(/\.emit_to\(/g) ?? []).length, 1);
+  assert.match(producer, /subscription\.publish_native_wakeup\(&document, emit\)/);
+  assert.match(producer, /subscription\.wait_hint\(\)\.await/);
+  assert.match(producer, /Ok\(false\) => continue/);
+  assert.match(producer, /while !document\.workspace_document_closed\(\)/);
+  assert.doesNotMatch(producer, /next_snapshot|\.preview|\.requests|\.activate\(/);
+  assert.equal((app.match(/spawn\(forward_workspace_approval_wakeups\(/g) ?? []).length, 1);
+  const worker = await readFile('src-tauri/src/settings/workspace_worker.rs', 'utf8');
+  assert.match(worker, /document\.with_workspace_document\(\|\| self\.lease\.publish_wakeup\(publish\)\)/);
+});
