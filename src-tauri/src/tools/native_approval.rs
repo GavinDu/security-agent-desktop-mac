@@ -360,7 +360,11 @@ mod tests {
             state.wait_listener_shutdown().await;
             supervisor.await;
         };
-        let (selected, ()) = tokio::join!(selection, drain);
+        let (selected, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(selection, drain)
+        })
+        .await
+        .unwrap();
         let selected = selected.unwrap();
         assert!(state.ensure_running().is_err());
         assert!(document.active().is_none());
@@ -385,14 +389,18 @@ mod tests {
                 token = Some(Uuid::parse_str(value["decision_token"].as_str().unwrap()).unwrap());
             },
         );
-        assert!(tickets.resolve(&document, token.unwrap(), id, true).unwrap());
+        assert!(tickets
+            .resolve(&document, token.unwrap(), id, true)
+            .unwrap());
         assert!(ask.await.unwrap().is_ok());
         let (next_id, next_ask) = pending(&selected.gate()).await;
         let next_ticket = tickets.prepare(&document, &client).unwrap();
         assert!(document.on_navigation(&url));
         check(&tickets, &document, next_ticket, StatusCode::FORBIDDEN);
         assert!(tickets.prepare(&document, &client).is_err());
-        assert!(tickets.resolve(&document, token.unwrap(), next_id, true).is_err());
+        assert!(tickets
+            .resolve(&document, token.unwrap(), next_id, true)
+            .is_err());
         let mut worker = workspace.take_for_shutdown().unwrap();
         worker.stop().await.unwrap();
         assert!(next_ask.await.unwrap().is_err());
