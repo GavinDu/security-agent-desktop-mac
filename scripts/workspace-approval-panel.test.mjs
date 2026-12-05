@@ -147,12 +147,15 @@ test('workspace wake hints preserve selected review and never trigger an automat
   const f = fixture(signal => { reads++; return read(signal); }, async () => { decisions++; return true; });
   const n = f.nodes;
   f.panel.wakeHint();
-  assert.match(n.refresh.textContent, /update available/);
+  assert.match(n.refresh.textContent, /check for updates/);
   assert.equal(reads, 0);
   n.refresh.click(); await settle();
-  assert.doesNotMatch(n.refresh.textContent, /update available/);
+  assert.doesNotMatch(n.refresh.textContent, /check for updates/);
   n.select.choose(a.id);
+  const optionsBeforeHint = [...n.select.children];
   f.panel.wakeHint(); f.panel.wakeHint();
+  assert.equal(n.select.children.length, optionsBeforeHint.length);
+  optionsBeforeHint.forEach((option, index) => assert.equal(n.select.children[index], option));
   assert.equal(n.select.value, a.id);
   assert.equal(n.text.textContent, 'local__read: <b>literal</b>');
   assert.equal(n.allow.disabled, false);
@@ -161,10 +164,10 @@ test('workspace wake hints preserve selected review and never trigger an automat
   n.allow.click(); await settle();
   assert.equal(decisions, 1);
   assert.match(n.notice.textContent, /approved once/);
-  assert.match(n.refresh.textContent, /update available/);
+  assert.match(n.refresh.textContent, /check for updates/);
   f.host.dispatchEvent(new Event('pagehide'));
   f.panel.wakeHint();
-  assert.doesNotMatch(n.refresh.textContent, /update available/);
+  assert.doesNotMatch(n.refresh.textContent, /check for updates/);
 });
 
 test('wake hint during an outstanding read survives its response', async () => {
@@ -174,7 +177,7 @@ test('wake hint during an outstanding read survives its response', async () => {
   f.panel.wakeHint();
   finish(await read(undefined)); await settle();
   assert.equal(reads, 1);
-  assert.match(f.nodes.refresh.textContent, /update available/);
+  assert.match(f.nodes.refresh.textContent, /check for updates/);
   assert.equal(f.nodes.select.value, '');
   assert.equal(f.nodes.allow.disabled, true);
 });

@@ -41,6 +41,12 @@ export function mountWorkspaceApprovalPanel(
   let wall = 0;
   let budget = 0;
 
+  function renderRefreshLabel(): void {
+    refresh.textContent = refreshSuggested
+      ? 'Refresh workspace approvals (check for updates)'
+      : 'Refresh workspace approvals';
+  }
+
   function render(): void {
     const entries = !disposed && phase === 'review' ? review.entries : [];
     const current = phase === 'review' && !disposed ? review.current : null;
@@ -55,9 +61,7 @@ export function mountWorkspaceApprovalPanel(
     select.value = current?.id ?? '';
     select.disabled = disposed || phase !== 'review' || !entries.length;
     refresh.disabled = disposed || review.busy;
-    refresh.textContent = refreshSuggested
-      ? 'Refresh workspace approvals (update available)'
-      : 'Refresh workspace approvals';
+    renderRefreshLabel();
     allow.disabled = deny.disabled = disposed || !current || review.busy;
     preview.textContent = current ? current.tool + ': ' + current.preview : '';
   }
@@ -187,7 +191,7 @@ export function mountWorkspaceApprovalPanel(
     wakeHint: () => {
       if (disposed) return;
       refreshSuggested = true;
-      render();
+      renderRefreshLabel();
     },
   };
 }
