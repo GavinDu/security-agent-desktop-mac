@@ -256,6 +256,28 @@ impl WorkspaceApprovalLease {
         result
     }
 
+    /// Metadata-free synchronous hint; empty inboxes may also wake. The
+    /// original workspace and epoch remain locked through the handoff.
+    fn publish_wakeup<T>(&self, publish: impl FnOnce() -> T) -> Result<T, String> {
+        let control = self
+            .client
+            .signal
+            .lock()
+            .map_err(|_| "Workspace signal unavailable")?;
+        let current = control
+            .active
+            .as_ref()
+            .filter(|current| {
+                !control.stopping
+                    && current.session == self.signal.session
+                    && Arc::ptr_eq(&current.gate, &self.signal.gate)
+            })
+            .ok_or("Workspace session unavailable")?;
+        let result = current.gate.publish_for_epoch(self.epoch, publish);
+        drop(control);
+        result
+    }
+
     pub(crate) fn resolve(&self, id: Uuid, allow: bool) -> Result<bool, String> {
         self.ensure_current()?;
         Ok(self.signal.gate.resolve_for_epoch(self.epoch, id, allow))
@@ -273,6 +295,22 @@ impl WorkspaceApprovalLease {
 }
 
 impl WorkspaceApprovalSubscription {
+    /// Forward only a unit-like refresh hint, not the received event or a
+    /// cloned pending snapshot. Lag and idle timeout can safely refresh.
+    /// The bounded callback must not await, enqueue metadata or re-enter.
+    pub(crate) async fn next_wakeup<T>(
+        &mut self,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        self.lease.ensure_current()?;
+        match tokio::time::timeout(std::time::Duration::from_secs(5), self.events.recv()).await {
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                Err("Workspace approval subscription closed".into())
+            }
+            _ => self.lease.publish_wakeup(publish),
+        }
+    }
+
     /// Events are wake hints, never authority or raw UI payload. A lagged
     /// receiver recovers from the bounded map. A bounded idle wait also
     /// notices retirement even though a retained gate keeps the sender alive.
@@ -2273,6 +2311,7 @@ IFS= read -r line
             .await
             .unwrap()
             .unwrap();
+        sub.next_wakeup(|| ()).await.unwrap();
         let snapshot = sub.next_snapshot().await.unwrap();
         assert_eq!(snapshot.requests.len(), 1);
         assert_eq!(snapshot.requests[0].id, req.id);
@@ -2281,6 +2320,72 @@ IFS= read -r line
         assert!(lease.snapshot().is_err());
         assert!(sub.next_snapshot().await.is_err());
         worker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_free_workspace_wakeup_rejects_rotated_replaced_and_stopped_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let a = worker.enroll().await.unwrap();
+        let b = worker.enroll().await.unwrap();
+        let first = worker.activate(a).await.unwrap();
+        let gate = first.gate();
+        let lease = worker.approval_lease(&first).unwrap();
+        let mut sub = lease.subscribe().unwrap();
+        let ask_gate = gate.clone();
+        let ask = tokio::spawn(async move {
+            ask_gate
+                .require_explicit_ask("local__read", "private preview")
+                .await
+        });
+        let hint = tokio::time::timeout(
+            Duration::from_secs(5),
+            sub.next_wakeup(|| {
+                assert!(lease.client.signal.try_lock().is_err());
+                "refresh"
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(hint, "refresh");
+        assert_eq!(lease.snapshot().unwrap().requests.len(), 1);
+        gate.rotate_after_dispatch().await.unwrap();
+        assert!(ask.await.unwrap().is_err());
+        assert!(sub
+            .next_wakeup(|| panic!("rotated hint published"))
+            .await
+            .is_err());
+        let rotated = worker.approval_lease(&first).unwrap();
+        let second = worker.replace(&first, b).await.unwrap();
+        assert!(rotated
+            .publish_wakeup(|| panic!("replaced hint published"))
+            .is_err());
+        let fresh = worker.approval_lease(&second).unwrap();
+        fresh.publish_wakeup(|| ()).unwrap();
+        // Isolate the poisoned control from the live worker so cleanup
+        // still runs through its ordinary terminal lifecycle.
+        let mut poisoned = fresh.clone();
+        poisoned.client.signal = Arc::new(Mutex::new(Control {
+            active: Some(second.clone()),
+            ..Control::default()
+        }));
+        let control = Arc::clone(&poisoned.client.signal);
+        assert!(std::thread::spawn(move || {
+            let _guard = control.lock().unwrap();
+            panic!("poison fixture");
+        })
+        .join()
+        .is_err());
+        assert!(poisoned
+            .publish_wakeup(|| panic!("poisoned hint published"))
+            .is_err());
+        worker.stop().await.unwrap();
+        assert!(fresh
+            .publish_wakeup(|| panic!("stopped hint published"))
+            .is_err());
     }
 
     async fn cancellation_provider(
