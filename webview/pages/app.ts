@@ -5,7 +5,7 @@ import { mountLocalChat } from './local-chat';
 import { connectorBridge } from '../bridges/connectors';
 import { PolicyWriteCoordinator, type ShellPolicy } from '../bridges/policy-write';
 import { RootWriteCoordinator } from '../bridges/root-write';
-import { RootSnapshotCoordinator } from '../bridges/root-snapshot';
+import { RootSnapshotCoordinator, withReadbackDeadline } from '../bridges/root-snapshot';
 
 const el = (id: string): HTMLElement => {
   const element = document.getElementById(id);
@@ -59,10 +59,12 @@ async function refresh(): Promise<void> {
   // not only when the Promise resolves. Clear remains available.
   grantRootButton.disabled = true;
   clearRootsButton.disabled = !rootSnapshots.canRevoke;
+  configuredRoots = [];
+  el('roots').textContent = 'Directory permissions pending confirmation.';
   try {
-    const [status, tools, settings] = await Promise.all([
+    const [status, tools, settings] = await withReadbackDeadline(Promise.all([
       connectorBridge.status(), connectorBridge.list(), connectorBridge.settings()
-    ]);
+    ]));
     renderStatus(status);
     // Only the newest authoritative readback may define the next grant array.
     if (rootSnapshots.applyRefresh(rootEpoch, settings.allowed_roots, settings.root_revision)) {
@@ -102,6 +104,8 @@ async function updateRoots(roots: string[]): Promise<void> {
   workspacePanel.invalidate();
   grantRootButton.disabled = true;
   clearRootsButton.disabled = true;
+  configuredRoots = [];
+  el('roots').textContent = 'Directory permissions pending confirmation.';
   el('settingsNotice').textContent = 'Updating directory permissions...';
   let persisted = false;
   try {
@@ -121,7 +125,7 @@ async function updateRoots(roots: string[]): Promise<void> {
     rootSnapshots.finishMutation();
     workspacePanel.invalidate();
     // Read back the actual state after the native call settles, successful
-    // or not. A failed readback keeps both controls disabled.
+    // or not. Failed readback disables additive grants; Clear may be retried.
     await refresh();
     grantRootButton.disabled = !rootSnapshots.canWrite;
     clearRootsButton.disabled = !rootSnapshots.canRevoke;
