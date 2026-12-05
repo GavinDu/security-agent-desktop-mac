@@ -121,6 +121,13 @@ pub fn run() {
                 .map_err(std::io::Error::other)?;
 
             #[cfg(target_os = "macos")]
+            let native_host = tauri::async_runtime::block_on(async {
+                Arc::new(tools::native_host::NativeFileHost::new(Arc::clone(
+                    &state.registry,
+                )))
+            });
+
+            #[cfg(target_os = "macos")]
             {
                 use crate::{
                     account_credentials::MacKeychain,
@@ -129,9 +136,13 @@ pub fn run() {
                 let support = dirs::home_dir()
                     .ok_or_else(|| std::io::Error::other("Home directory unavailable"))?
                     .join(crate::single_instance::DESKTOP_PRIVATE_DIRECTORY);
-                let worker =
-                    tauri::async_runtime::block_on(WorkspaceWorker::start(support, MacKeychain))
-                        .map_err(std::io::Error::other)?;
+                let worker = tauri::async_runtime::block_on(WorkspaceWorker::start_legacy_bound(
+                    support,
+                    MacKeychain,
+                    &native_host,
+                    &state,
+                ))
+                .map_err(std::io::Error::other)?;
                 // No account activation, migration, or public workspace command.
                 app.manage(WorkspaceHost::new(worker));
                 app.manage(tools::native_approval::ApprovalTickets::default());
@@ -153,11 +164,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             let builder = {
                 // Bind native file capability to the first trusted document.
-                let host = tauri::async_runtime::block_on(async {
-                    Arc::new(tools::native_host::NativeFileHost::new(Arc::clone(
-                        &state.registry,
-                    )))
-                });
+                let host = native_host;
                 app.manage(Arc::clone(&host));
                 let navigation_host = Arc::clone(&host);
                 builder
