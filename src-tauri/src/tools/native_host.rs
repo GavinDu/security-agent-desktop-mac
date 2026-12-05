@@ -135,9 +135,7 @@ impl NativeFileHost {
         state: &'a Arc<AgentState>,
     ) -> Result<impl std::future::Future<Output = Result<LegacyNativeDrain, String>> + 'a, String>
     {
-        if !self.registry.ptr_eq(&Arc::downgrade(&state.registry)) {
-            return Err("Legacy document registry identity changed".into());
-        }
+        self.ensure_registry_for(state)?;
         // Commit terminal agent intent before waiting for any synchronous
         // document handoff. No document mutex survives into the drain.
         let drain = state.retire_settings_writes();
@@ -147,6 +145,13 @@ impl NativeFileHost {
             let settings = drain.await?;
             Ok(LegacyNativeDrain { settings, host })
         })
+    }
+
+    pub(crate) fn ensure_registry_for(&self, state: &Arc<AgentState>) -> Result<(), String> {
+        if !self.registry.ptr_eq(&Arc::downgrade(&state.registry)) {
+            return Err("Legacy document registry identity changed".into());
+        }
+        Ok(())
     }
 
     fn close_checked(&self) -> Result<(), String> {

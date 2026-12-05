@@ -13,6 +13,13 @@ use crate::{
         mcp_catalog::McpPolicy,
     },
 };
+#[cfg(any(target_os = "macos", test))]
+use crate::{
+    agent::AgentState,
+    tools::native_host::{LegacyNativeDrain, NativeFileHost},
+};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::Weak;
 use std::{
     collections::BTreeSet,
     net::SocketAddrV4,
@@ -78,13 +85,36 @@ struct PendingActivation {
     canceled: Arc<Notify>,
 }
 
+// Bound before the worker thread starts. This is an irreversible admission
+// prerequisite, not an account selection or a new active-session capability.
+#[cfg(any(target_os = "macos", test))]
+struct LegacyActivationBinding {
+    host: Weak<NativeFileHost>,
+    state: Weak<AgentState>,
+}
+
 #[derive(Default)]
 struct Control {
+    #[cfg(any(target_os = "macos", test))]
+    legacy_binding: Option<LegacyActivationBinding>,
     stopping: bool,
     stopped_cleanly: bool,
     active: Option<SessionSignal>,
     pending_activation: Option<PendingActivation>,
     catalog_revision: Uuid,
+}
+
+impl Control {
+    fn legacy_activation_blocked(&self) -> bool {
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.legacy_binding.is_some()
+        }
+        #[cfg(not(any(target_os = "macos", test)))]
+        {
+            false
+        }
+    }
 }
 
 /// Cloneable trusted command lease. Weak sender cannot keep an abandoned
@@ -432,10 +462,40 @@ impl WorkspaceWorker {
         support: PathBuf,
         store: S,
     ) -> Result<Self, String> {
+        Self::start_with_control(support, store, Control::default()).await
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) async fn start_legacy_bound<S: Store + Send + 'static>(
+        support: PathBuf,
+        store: S,
+        old_host: &Arc<NativeFileHost>,
+        old_state: &Arc<AgentState>,
+    ) -> Result<Self, String> {
+        old_host.ensure_registry_for(old_state)?;
+        Self::start_with_control(
+            support,
+            store,
+            Control {
+                legacy_binding: Some(LegacyActivationBinding {
+                    host: Arc::downgrade(old_host),
+                    state: Arc::downgrade(old_state),
+                }),
+                ..Control::default()
+            },
+        )
+        .await
+    }
+
+    async fn start_with_control<S: Store + Send + 'static>(
+        support: PathBuf,
+        store: S,
+        initial: Control,
+    ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel(CAPACITY);
         let (ready, opened) = oneshot::channel::<Result<(), String>>();
         let (exit, exited) = oneshot::channel();
-        let signal = Arc::new(Mutex::new(Control::default()));
+        let signal = Arc::new(Mutex::new(initial));
         let worker_signal = signal.clone();
         std::thread::Builder::new()
             .name("account-runtime".into())
@@ -486,11 +546,47 @@ impl WorkspaceClient {
         if control.stopping || matches!(&command, Command::Stop(_)) {
             return Err("Workspace worker stopping".into());
         }
+        if control.legacy_activation_blocked()
+            && matches!(&command, Command::Activate(..) | Command::Replace(..))
+        {
+            return Err("Legacy workspace retirement required".into());
+        }
         self.tx
             .upgrade()
             .ok_or("Workspace worker unavailable")?
             .try_send(command)
             .map_err(|_| "Workspace worker busy or unavailable".into())
+    }
+
+    // Trusted-only, move-only proof. No session is published here. Once the
+    // exact legacy incarnation is drained, normal activation may be retried
+    // without reopening legacy authority or repeating accepted retirement.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn release_legacy_activation(
+        &self,
+        receipt: LegacyNativeDrain,
+        old_host: &Arc<NativeFileHost>,
+        old_state: &Arc<AgentState>,
+    ) -> Result<(), String> {
+        receipt.ensure_for(old_host, old_state)?;
+        let mut control = self
+            .signal
+            .lock()
+            .map_err(|_| "Workspace signal unavailable")?;
+        if control.stopping || control.active.is_some() || control.pending_activation.is_some() {
+            return Err("Workspace activation unavailable".into());
+        }
+        let binding = control
+            .legacy_binding
+            .as_ref()
+            .filter(|binding| {
+                binding.host.ptr_eq(&Arc::downgrade(old_host))
+                    && binding.state.ptr_eq(&Arc::downgrade(old_state))
+            })
+            .ok_or("Legacy workspace retirement identity changed")?;
+        let _ = binding;
+        control.legacy_binding = None;
+        Ok(())
     }
 
     pub(crate) async fn enroll(&self) -> Result<AccountId, String> {
@@ -945,10 +1041,13 @@ async fn serve<S: Store>(
 ) {
     let mut active: Option<ActiveSession> = None;
     while let Some(command) = rx.recv().await {
-        let stopping = signal
+        let (stopping, legacy_blocked) = signal
             .lock()
-            .map(|control| control.stopping)
-            .unwrap_or(true);
+            .map(|control| (control.stopping, control.legacy_activation_blocked()))
+            .unwrap_or((true, true));
+        if legacy_blocked && matches!(&command, Command::Activate(..) | Command::Replace(..)) {
+            continue;
+        }
         if stopping && !matches!(&command, Command::Stop(_) | Command::Retire(_, _)) {
             // Dropping the reply denies queued work after shutdown intent.
             continue;
@@ -1139,6 +1238,94 @@ IFS= read -r line || exit 4
 printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"fixture"}]}}'
 IFS= read -r line
 "#;
+    #[tokio::test(flavor = "current_thread")]
+    async fn legacy_bound_worker_requires_exact_terminal_native_drain() {
+        use crate::settings::AgentSettings;
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AgentState::new(
+            "legacy-activation-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let host = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let wrong_host = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let other = AgentState::new(
+            "other-legacy-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let other_host = Arc::new(NativeFileHost::new(Arc::clone(&other.registry)));
+        assert!(WorkspaceWorker::start_legacy_bound(
+            dir.path().to_owned(),
+            Fixture::default(),
+            &host,
+            &other,
+        )
+        .await
+        .is_err());
+        let mut worker = WorkspaceWorker::start_legacy_bound(
+            dir.path().to_owned(),
+            Fixture::default(),
+            &host,
+            &state,
+        )
+        .await
+        .unwrap();
+        let a = worker.enroll().await.unwrap();
+        let b = worker.enroll().await.unwrap();
+        assert_eq!(
+            worker.activate(a).await.err().unwrap(),
+            "Legacy workspace retirement required"
+        );
+        assert!(worker.current_signal().unwrap().is_none());
+        let (tx, rx) = oneshot::channel();
+        worker.tx.send(Command::Activate(a, tx)).await.unwrap();
+        assert!(receive(rx).await.is_err());
+
+        let other_receipt = other_host.retire_legacy(&other).unwrap().await.unwrap();
+        assert!(worker
+            .release_legacy_activation(other_receipt, &other_host, &other)
+            .is_err());
+        assert!(state.ensure_running().is_ok());
+        let epoch = state.gate.current_epoch().unwrap();
+        let lease = state.gate.try_owned_dispatch_for_epoch(epoch).unwrap();
+        let mut waiting = Box::pin(host.retire_legacy(&state).unwrap());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Pending));
+        drop(waiting);
+        assert!(state.ensure_running().is_err());
+        assert!(worker.activate(a).await.is_err());
+        assert!(worker.current_signal().unwrap().is_none());
+        drop(lease);
+
+        let wrong_receipt = wrong_host.retire_legacy(&state).unwrap().await.unwrap();
+        assert!(worker
+            .release_legacy_activation(wrong_receipt, &wrong_host, &state)
+            .is_err());
+        assert!(worker.activate(a).await.is_err());
+        let receipt = host.retire_legacy(&state).unwrap().await.unwrap();
+        worker
+            .release_legacy_activation(receipt, &host, &state)
+            .unwrap();
+        assert!(worker.current_signal().unwrap().is_none());
+        let first = worker.activate(a).await.unwrap();
+        let next = worker.replace(&first, b).await.unwrap();
+        assert!(first.gate().ensure_running().is_err());
+        assert!(next.gate().ensure_running().is_ok());
+        worker.stop().await.unwrap();
+        let receipt = host.retire_legacy(&state).unwrap().await.unwrap();
+        assert!(worker
+            .release_legacy_activation(receipt, &host, &state)
+            .is_err());
+    }
+
     #[tokio::test]
     async fn activation_ack_deadline_denies_late_send_and_preserves_ready_ack() {
         let (ack, accepted) = oneshot::channel();
