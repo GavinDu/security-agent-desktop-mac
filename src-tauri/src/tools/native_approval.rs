@@ -374,7 +374,14 @@ mod tests {
             assert_eq!(reply.status(), StatusCode::FORBIDDEN);
             assert!(!String::from_utf8_lossy(reply.body()).contains("legacy file canary"));
         });
+        let lease = client.approval_lease(&selected).unwrap();
+        let mut wakeups = lease.subscribe().unwrap();
         let (id, ask) = pending(&selected.gate()).await;
+        assert!(wakeups.wait_hint().await.unwrap());
+        assert_eq!(
+            wakeups.publish_native_wakeup(&document, || "wake").unwrap(),
+            "wake"
+        );
         let ticket = tickets.prepare(&document, &client).unwrap();
         let mut token = None;
         tickets.dispatch(
@@ -393,9 +400,15 @@ mod tests {
             .resolve(&document, token.unwrap(), id, true)
             .unwrap());
         assert!(ask.await.unwrap().is_ok());
+        assert!(!wakeups.wait_hint().await.unwrap());
         let (next_id, next_ask) = pending(&selected.gate()).await;
+        assert!(wakeups.wait_hint().await.unwrap());
         let next_ticket = tickets.prepare(&document, &client).unwrap();
         assert!(document.on_navigation(&url));
+        assert!(document.workspace_document_closed());
+        assert!(wakeups
+            .publish_native_wakeup(&document, || panic!("reloaded document woke"))
+            .is_err());
         check(&tickets, &document, next_ticket, StatusCode::FORBIDDEN);
         assert!(tickets.prepare(&document, &client).is_err());
         assert!(tickets
