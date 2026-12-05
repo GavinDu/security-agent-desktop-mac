@@ -60,8 +60,8 @@ pub async fn serve(listener: TcpListener, state: Arc<AgentState>) -> Result<(), 
 
 /// Keep the local listener available after temporary bind failures such as a
 /// port conflict. Never bind to another interface or widen the security policy.
-pub async fn serve_with_retries(state: Arc<AgentState>) {
-    serve_with_retry_interval(state, Duration::from_secs(5)).await;
+pub fn serve_with_retries(state: Arc<AgentState>) -> impl std::future::Future<Output = ()> {
+    serve_with_retry_interval(state, Duration::from_secs(5))
 }
 
 // System I/O error Display/Debug can contain local paths or platform details.
@@ -75,8 +75,25 @@ fn safe_listener_log_reason(kind: std::io::ErrorKind) -> &'static str {
     }
 }
 
-async fn serve_with_retry_interval(state: Arc<AgentState>, retry: Duration) {
+fn serve_with_retry_interval(
+    state: Arc<AgentState>,
+    retry: Duration,
+) -> impl std::future::Future<Output = ()> {
+    let supervisor = state.claim_listener();
+    async move {
+        let Ok(supervisor) = supervisor else {
+            eprintln!("Legacy listener supervisor already claimed");
+            return;
+        };
+        if run_listener_loop(&state, retry).await {
+            supervisor.finish();
+        }
+    }
+}
+
+async fn run_listener_loop(state: &Arc<AgentState>, retry: Duration) -> bool {
     let mut prior_bind_error = None;
+    let mut confirmed = true;
     loop {
         // Terminal retirement is sticky and wins even if bind is ready.
         let bound = tokio::select! {
@@ -91,6 +108,9 @@ async fn serve_with_retry_interval(state: Arc<AgentState>, retry: Duration) {
                 match serve(listener, state.clone()).await {
                     Ok(()) => state.mark_listener_stopped().await,
                     Err(error) => {
+                        // An unexpected server exit may not certify its
+                        // connection tasks. Recovery cannot erase uncertainty.
+                        confirmed = false;
                         eprintln!(
                             "Local agent listener stopped unexpectedly: {}",
                             safe_listener_log_reason(error.kind())
@@ -121,6 +141,7 @@ async fn serve_with_retry_interval(state: Arc<AgentState>, retry: Duration) {
     // Only publish stopped after the listener and its graceful drain
     // return. A stalled client may delay drain; no bounded-drain claim.
     state.mark_listener_stopped().await;
+    confirmed
 }
 
 /// A Host header is not an authentication factor, and must never redefine
@@ -2396,10 +2417,10 @@ mod tests {
         let bind = blocking.local_addr().unwrap();
         let state =
             AgentState::new("not-a-live-secret".into(), bind, AgentSettings::default()).unwrap();
-        let runner = tokio::spawn(serve_with_retry_interval(
-            state.clone(),
-            Duration::from_millis(25),
-        ));
+        let supervisor = serve_with_retry_interval(state.clone(), Duration::from_millis(25));
+        assert!(state.wait_legacy_listener_drain().await.is_err());
+        assert!(state.claim_listener().is_err());
+        let runner = tokio::spawn(supervisor);
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if state.status_snapshot().await["error"]
@@ -2441,6 +2462,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(state.status_snapshot().await["online"], false);
+        let receipt = state.wait_legacy_listener_drain().await.unwrap();
+        assert!(receipt.ensure_for(&state).is_ok());
+        assert!(state.claim_listener().is_err());
         let blocking = TcpListener::bind(bind).await.unwrap();
 
         // A canceled/unpolled trusted drain also interrupts a bind retry,
@@ -2469,17 +2493,68 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(retry_state.status_snapshot().await["online"], false);
+        assert!(receipt.ensure_for(&retry_state).is_err());
+        assert!(retry_state.wait_legacy_listener_drain().await.is_ok());
         drop(blocking);
 
         // Retirement preceding listener startup must not bind at all.
+        let retired =
+            AgentState::new("retired-fixture".into(), bind, AgentSettings::default()).unwrap();
+        retired.begin_shutdown();
+        assert!(retired.wait_legacy_listener_drain().await.is_err());
         tokio::time::timeout(
             Duration::from_secs(3),
-            serve_with_retry_interval(retry_state.clone(), Duration::from_secs(60)),
+            serve_with_retry_interval(retired.clone(), Duration::from_secs(60)),
         )
         .await
         .unwrap();
-        assert_eq!(retry_state.status_snapshot().await["online"], false);
+        assert_eq!(retired.status_snapshot().await["online"], false);
+        assert!(retired.wait_legacy_listener_drain().await.is_ok());
         let _free = TcpListener::bind(bind).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn canceled_listener_supervisor_never_mints_drain_receipt() {
+        use std::{future::Future, task::Waker};
+
+        let make_state = || {
+            AgentState::new(
+                "listener-lifecycle-fixture".into(),
+                "127.0.0.1:8080".parse().unwrap(),
+                AgentSettings::default(),
+            )
+            .unwrap()
+        };
+        let state = make_state();
+        let owner = serve_with_retry_interval(state.clone(), Duration::from_secs(60));
+        assert!(state.claim_listener().is_err());
+        state.begin_shutdown();
+        let mut wait = Box::pin(state.wait_legacy_listener_drain());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Pending));
+        drop(wait);
+        drop(owner);
+        assert!(state.wait_legacy_listener_drain().await.is_err());
+        assert!(state.claim_listener().is_err());
+
+        let state = make_state();
+        let task = tokio::spawn(serve_with_retry_interval(
+            state.clone(),
+            Duration::from_secs(60),
+        ));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        state.begin_shutdown();
+        assert!(state.wait_legacy_listener_drain().await.is_err());
+
+        let state = make_state();
+        let owner = serve_with_retry_interval(state.clone(), Duration::from_secs(60));
+        state.begin_shutdown();
+        let mut wait = Box::pin(state.wait_legacy_listener_drain());
+        assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Pending));
+        drop(wait);
+        owner.await;
+        assert!(state.wait_legacy_listener_drain().await.is_ok());
     }
 
     #[tokio::test]
