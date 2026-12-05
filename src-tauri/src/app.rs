@@ -237,8 +237,7 @@ pub fn run() {
                     .state::<WorkspaceHost>()
                     .client()
                     .map_err(std::io::Error::other)?;
-                let document =
-                    Arc::clone(&app.state::<Arc<tools::native_host::NativeFileHost>>());
+                let document = Arc::clone(&app.state::<Arc<tools::native_host::NativeFileHost>>());
                 tauri::async_runtime::spawn(forward_workspace_approval_wakeups(
                     app.handle().clone(),
                     document,
