@@ -109,7 +109,9 @@ impl Control {
     fn legacy_activation_blocked(&self) -> bool {
         #[cfg(any(target_os = "macos", test))]
         {
-            self.legacy_binding.as_ref().is_some_and(|binding| !binding.released)
+            self.legacy_binding
+                .as_ref()
+                .is_some_and(|binding| !binding.released)
         }
         #[cfg(not(any(target_os = "macos", test)))]
         {
