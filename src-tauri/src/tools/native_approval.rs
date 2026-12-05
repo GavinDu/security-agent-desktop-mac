@@ -49,7 +49,7 @@ impl ApprovalTickets {
     }
 
     fn prepare(&self, document: &NativeFileHost, client: &WorkspaceClient) -> Result<Uuid, String> {
-        document.with_active_document(|| {
+        document.with_workspace_document(|| {
             let mut slot = self.slot.lock().map_err(|_| DENIED)?;
             *slot = None;
             let signal = client.current_signal()?.ok_or(DENIED)?;
@@ -71,7 +71,7 @@ impl ApprovalTickets {
         id: Uuid,
         allow: bool,
     ) -> Result<bool, String> {
-        document.with_active_document(|| {
+        document.with_workspace_document(|| {
             let mut presented = self.presented.lock().map_err(|_| DENIED)?;
             let Some(current) = presented.as_mut() else {
                 return Ok(false);
@@ -109,7 +109,7 @@ impl ApprovalTickets {
             trusted,
             request,
             |id, handoff| {
-                document.with_active_document(|| {
+                document.with_workspace_document(|| {
                     let mut slot = self.slot.lock().map_err(|_| DENIED)?;
                     if !slot.as_ref().is_some_and(|ticket| ticket.id == id) {
                         return Err(DENIED.into());
@@ -307,6 +307,119 @@ mod tests {
             .unwrap()
             .unwrap();
         (Uuid::parse_str(&request.id).unwrap(), ask)
+    }
+
+    #[tokio::test]
+    async fn bound_workspace_approval_survives_only_verified_legacy_file_retirement() {
+        use crate::{
+            agent::AgentState,
+            settings::{workspace_worker::WorkspaceHost, AgentSettings},
+            tools::registry::ToolCall,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canary.txt");
+        std::fs::write(&file, "legacy file canary").unwrap();
+        let support = tempfile::tempdir().unwrap();
+        let state = AgentState::new(
+            "workspace-route-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings {
+                allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
+                ..AgentSettings::default()
+            },
+        )
+        .unwrap();
+        let document = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let worker = WorkspaceWorker::start_legacy_bound(
+            support.path().to_owned(),
+            Fixture::default(),
+            &document,
+            &state,
+        )
+        .await
+        .unwrap();
+        let account = worker.enroll().await.unwrap();
+        let workspace = WorkspaceHost::new(worker);
+        let client = workspace.client().unwrap();
+        let tickets = ApprovalTickets::default();
+        let url = Url::parse("tauri://localhost/index.html").unwrap();
+        assert!(document.on_navigation(&url));
+        document.on_page_load("main", &url, PageLoadEvent::Started);
+        document.on_page_load("main", &url, PageLoadEvent::Finished);
+        let file_session = document.active().unwrap();
+        let call = ToolCall {
+            name: "filesystem__read_file".into(),
+            arguments: serde_json::json!({"path": file}),
+        };
+        let file_ticket = file_session.prepare("main", true, call).await.unwrap();
+        assert!(tickets.prepare(&document, &client).is_err());
+        let supervisor = crate::agent::server::serve_with_retries(Arc::clone(&state));
+        let selection = workspace.select_initial_account(account, &document, &state);
+        let drain = async {
+            state.wait_listener_shutdown().await;
+            supervisor.await;
+        };
+        let (selected, ()) = tokio::join!(selection, drain);
+        let selected = selected.unwrap();
+        assert!(state.ensure_running().is_err());
+        assert!(document.active().is_none());
+        assert!(document.with_active_document(|| Ok(())).is_err());
+        let legacy_request = request(file_ticket, "/redeem");
+        file_session.redeem("main", true, &legacy_request, |reply| {
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+            assert!(!String::from_utf8_lossy(reply.body()).contains("legacy file canary"));
+        });
+        let (id, ask) = pending(&selected.gate()).await;
+        let ticket = tickets.prepare(&document, &client).unwrap();
+        let mut token = None;
+        tickets.dispatch(
+            &document,
+            "main",
+            true,
+            &request(ticket, "/approval"),
+            |reply| {
+                assert_eq!(reply.status(), StatusCode::OK);
+                let value: serde_json::Value = serde_json::from_slice(reply.body()).unwrap();
+                assert_eq!(value["requests"][0]["preview"], "fixture preview");
+                token = Some(Uuid::parse_str(value["decision_token"].as_str().unwrap()).unwrap());
+            },
+        );
+        assert!(tickets.resolve(&document, token.unwrap(), id, true).unwrap());
+        assert!(ask.await.unwrap().is_ok());
+        let (next_id, next_ask) = pending(&selected.gate()).await;
+        let next_ticket = tickets.prepare(&document, &client).unwrap();
+        assert!(document.on_navigation(&url));
+        check(&tickets, &document, next_ticket, StatusCode::FORBIDDEN);
+        assert!(tickets.prepare(&document, &client).is_err());
+        assert!(tickets.resolve(&document, token.unwrap(), next_id, true).is_err());
+        let mut worker = workspace.take_for_shutdown().unwrap();
+        worker.stop().await.unwrap();
+        assert!(next_ask.await.unwrap().is_err());
+        assert!(document.with_workspace_document(|| Ok(())).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_retirement_does_not_activate_unverified_workspace_document() {
+        use crate::{agent::AgentState, settings::AgentSettings};
+        let state = AgentState::new(
+            "unverified-document-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let document = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let url = Url::parse("tauri://localhost/index.html").unwrap();
+        assert!(document.on_navigation(&url));
+        document.on_page_load("main", &url, PageLoadEvent::Started);
+        document.retire_legacy(&state).unwrap().await.unwrap();
+        document.on_page_load("main", &url, PageLoadEvent::Finished);
+        assert!(document.active().is_none());
+        assert!(document.with_workspace_document(|| Ok(())).is_err());
+        assert!(document.on_navigation(&url));
+        document.on_page_load("main", &url, PageLoadEvent::Started);
+        document.on_page_load("main", &url, PageLoadEvent::Finished);
+        assert!(document.with_workspace_document(|| Ok(())).is_err());
     }
 
     #[tokio::test]

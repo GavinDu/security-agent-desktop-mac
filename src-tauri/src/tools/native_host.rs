@@ -1,6 +1,7 @@
 //! Fail-closed host lifetime for the native file transport. This deliberately
-//! allows only the first trusted document lifetime in a process. A reload or
-//! replacement closes native file admission until a fresh process starts.
+//! allows only the first trusted document lifetime in a process. Legacy
+//! retirement closes file admission, while an already verified document
+//! may still present exact workspace approvals. Reload closes both.
 use super::{native_session::NativeFileSession, registry::ToolRegistry};
 use crate::{
     agent::{AgentState, LegacySettingsDrain},
@@ -15,6 +16,7 @@ enum Phase {
     Navigating,
     Started,
     Active,
+    WorkspaceOnly,
     Closed,
 }
 
@@ -24,7 +26,7 @@ pub(crate) struct NativeFileHost {
     registry: Weak<ToolRegistry>,
 }
 
-/// Proof of terminal closure of the exact first-document file host and
+/// Proof of terminal closure of the exact legacy file capability and
 /// the original legacy settings/approval-dispatch drain. Not proof of
 /// destruction of WKWebView or delivery of ordinary IPC/socket responses.
 #[allow(dead_code)]
@@ -126,6 +128,21 @@ impl NativeFileHost {
         result
     }
 
+    /// Workspace approval handoff for the original verified document.
+    /// This never grants legacy file authority or revives a closed document.
+    pub(crate) fn with_workspace_document<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let phase = self.phase.lock().map_err(|_| "Document unavailable")?;
+        if !matches!(*phase, Phase::Active | Phase::WorkspaceOnly) {
+            return Err("Document unavailable".into());
+        }
+        let result = operation();
+        drop(phase);
+        result
+    }
+
     /// Trusted Rust-only transition prerequisite, never an IPC command.
     /// Reject a mismatched host before retiring anything. The old authority
     /// and document close synchronously even if the waiter is never polled.
@@ -139,7 +156,7 @@ impl NativeFileHost {
         // Commit terminal agent intent before waiting for any synchronous
         // document handoff. No document mutex survives into the drain.
         let drain = state.retire_settings_writes();
-        self.close_checked()?;
+        self.retire_file_checked()?;
         let host = Arc::downgrade(self);
         Ok(async move {
             let settings = drain.await?;
@@ -154,11 +171,16 @@ impl NativeFileHost {
         Ok(())
     }
 
-    fn close_checked(&self) -> Result<(), String> {
+    fn retire_file_checked(&self) -> Result<(), String> {
         match self.phase.lock() {
             Ok(mut phase) => {
+                let verified = matches!(*phase, Phase::Active | Phase::WorkspaceOnly);
                 *phase = Phase::Closed;
-                self.session.close()
+                self.session.close()?;
+                if verified {
+                    *phase = Phase::WorkspaceOnly;
+                }
+                Ok(())
             }
             Err(_) => {
                 let _ = self.session.close();
