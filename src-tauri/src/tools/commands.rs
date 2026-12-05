@@ -102,12 +102,8 @@ pub async fn invoke_tool(
 
 // Only an opaque one-use ticket crosses ordinary IPC, never a preview.
 #[tauri::command]
-pub fn prepare_workspace_approvals(
-    window: WebviewWindow,
-    state: State<'_, Arc<AgentState>>,
-) -> Result<String, String> {
+pub fn prepare_workspace_approvals(window: WebviewWindow) -> Result<String, String> {
     navigation::ensure_privileged_webview(&window)?;
-    state.ensure_running()?;
     #[cfg(target_os = "macos")]
     {
         super::native_approval::prepare(&window)
@@ -123,13 +119,11 @@ pub fn prepare_workspace_approvals(
 #[tauri::command]
 pub fn respond_workspace_approval(
     window: WebviewWindow,
-    state: State<'_, Arc<AgentState>>,
     decision_token: String,
     id: String,
     allow: bool,
 ) -> Result<bool, String> {
     navigation::ensure_privileged_webview(&window)?;
-    state.ensure_running()?;
     let token = Uuid::parse_str(&decision_token).map_err(|_| "Approval context changed")?;
     let id = Uuid::parse_str(&id).map_err(|_| "Approval context changed")?;
     #[cfg(target_os = "macos")]
