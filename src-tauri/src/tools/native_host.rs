@@ -189,6 +189,11 @@ impl NativeFileHost {
         }
     }
 
+    /// Terminal documents cannot be revived; poison also ends forwarding.
+    pub(crate) fn workspace_document_closed(&self) -> bool {
+        self.phase.lock().map_or(true, |phase| *phase == Phase::Closed)
+    }
+
     pub(crate) fn close(&self) {
         if let Ok(mut phase) = self.phase.lock() {
             self.close_locked(&mut phase);
