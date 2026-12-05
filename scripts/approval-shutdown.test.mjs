@@ -63,7 +63,8 @@ test('dormant workspace worker belongs only to trusted native lifecycle (#322)',
   assert.match(native, /current\.remaining\.remove\(&id\)/);
   assert.match(native, /current\.lease\.resolve\(id, allow\)/);
   assert.match(commands, /native_approval::resolve\(&window, token, id, allow\)/);
-  assert.equal((native.match(/document\.with_workspace_document\(/g) ?? []).length, 3);
+  const productionNative = native.split('#[cfg(test)]')[0];
+  assert.equal((productionNative.match(/document\.with_workspace_document\(/g) ?? []).length, 3);
   const host = await readFile('src-tauri/src/tools/native_host.rs', 'utf8');
   assert.match(host, /matches!\(\*phase, Phase::Active \| Phase::WorkspaceOnly\)/);
   assert.match(host, /self\.session\.close\(\)\?;[\s\S]*?\*phase = Phase::WorkspaceOnly/);
