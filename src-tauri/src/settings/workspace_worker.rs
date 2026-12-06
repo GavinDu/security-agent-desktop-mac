@@ -362,7 +362,7 @@ pub(crate) struct WorkspaceCatalogReceipt {
 }
 
 impl WorkspaceCatalogReceipt {
-    fn ensure_current(&self) -> Result<(), String> {
+    pub(crate) fn ensure_current(&self) -> Result<(), String> {
         let control = self
             .client
             .signal
@@ -1968,6 +1968,103 @@ IFS= read -r line
         let last = worker.catalog_receipt(third.session()).await.unwrap();
         worker.stop().await.unwrap();
         assert!(last.publish(|_| panic!("terminal session")).is_err());
+    }
+
+    #[tokio::test]
+    async fn native_catalog_ticket_binds_document_revision_epoch_and_session() {
+        use crate::{
+            settings::AgentSettings,
+            tools::native_catalog::CatalogTickets,
+        };
+        use tauri::{webview::PageLoadEvent, Url};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AgentState::new(
+            "catalog-ticket-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let document = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let other = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let url = Url::parse("tauri://localhost/index.html").unwrap();
+        let tickets = CatalogTickets::new(&document);
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        assert!(tickets.prepare(&document, &worker).await.is_err());
+        for host in [&document, &other] {
+            assert!(host.on_navigation(&url));
+            host.on_page_load("main", &url, PageLoadEvent::Started);
+            host.on_page_load("main", &url, PageLoadEvent::Finished);
+        }
+        assert!(tickets.prepare(&document, &worker).await.is_err());
+        let a = worker.enroll().await.unwrap();
+        let b = worker.enroll().await.unwrap();
+        let first = worker.activate(a).await.unwrap();
+        let session = first.session();
+        worker
+            .add_stdio(
+                session,
+                "local".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), CHILD.into()],
+                "/".into(),
+            )
+            .await
+            .unwrap();
+        let empty = tickets.prepare(&document, &worker).await.unwrap();
+        assert_eq!(tickets.redeem(&document, empty, |bytes| bytes).unwrap(), b"[]");
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Ask)
+            .await
+            .unwrap();
+        let old = tickets.prepare(&document, &worker).await.unwrap();
+        let live = tickets.prepare(&document, &worker).await.unwrap();
+        for id in [old, Uuid::new_v4()] {
+            assert!(tickets.redeem(&document, id, |_| panic!("wrong ticket")).is_err());
+        }
+        assert!(tickets.redeem(&other, live, |_| panic!("wrong document")).is_err());
+        assert!(tickets.prepare(&other, &worker).await.is_err());
+        tickets
+            .redeem(&document, live, |bytes| {
+                assert!(document.fixture_document_locked());
+                assert!(tickets.fixture_slot_locked());
+                assert!(worker.signal.try_lock().is_err());
+                let value: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(value.as_array().unwrap().len(), 1);
+                assert_eq!(value[0]["function"]["name"], "local__read");
+            })
+            .unwrap();
+        assert!(tickets.redeem(&document, live, |_| panic!("replay")).is_err());
+
+        let expired = tickets.prepare(&document, &worker).await.unwrap();
+        tickets.fixture_expire();
+        assert!(tickets.redeem(&document, expired, |_| panic!("expired")).is_err());
+
+        let stale = tickets.prepare(&document, &worker).await.unwrap();
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Disable)
+            .await
+            .unwrap();
+        assert!(tickets.redeem(&document, stale, |_| panic!("stale revision")).is_err());
+        let stale = tickets.prepare(&document, &worker).await.unwrap();
+        let second = worker.replace(&first, b).await.unwrap();
+        assert!(tickets.redeem(&document, stale, |_| panic!("stale session")).is_err());
+        let stale = tickets.prepare(&document, &worker).await.unwrap();
+        second.gate().rotate_after_dispatch().await.unwrap();
+        assert!(tickets.redeem(&document, stale, |_| panic!("stale epoch")).is_err());
+        let _third = worker.replace(&second, a).await.unwrap();
+        let stale = tickets.prepare(&document, &worker).await.unwrap();
+        assert!(document.on_navigation(&url));
+        assert!(tickets.redeem(&document, stale, |_| panic!("reloaded")).is_err());
+        assert!(tickets.prepare(&document, &worker).await.is_err());
+
+        let terminal = CatalogTickets::new(&other);
+        let stale = terminal.prepare(&other, &worker).await.unwrap();
+        worker.stop().await.unwrap();
+        assert!(terminal.redeem(&other, stale, |_| panic!("shutdown")).is_err());
+        assert!(terminal.prepare(&other, &worker).await.is_err());
     }
 
     #[tokio::test]

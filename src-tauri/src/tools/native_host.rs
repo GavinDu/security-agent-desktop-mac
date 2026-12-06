@@ -189,6 +189,11 @@ impl NativeFileHost {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_document_locked(&self) -> bool {
+        self.phase.try_lock().is_err()
+    }
+
     /// Terminal documents cannot be revived; poison also ends forwarding.
     pub(crate) fn workspace_document_closed(&self) -> bool {
         self.phase
