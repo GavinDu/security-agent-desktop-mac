@@ -116,6 +116,19 @@ impl CatalogTickets {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_poison(&self) {
+        std::thread::scope(|scope| {
+            assert!(scope
+                .spawn(|| {
+                    let _slot = self.slot.lock().unwrap();
+                    panic!("poison fixture");
+                })
+                .join()
+                .is_err());
+        });
+    }
+
+    #[cfg(test)]
     pub(crate) fn fixture_expire(&self) {
         self.slot.lock().unwrap().as_mut().unwrap().expires = Instant::now();
     }

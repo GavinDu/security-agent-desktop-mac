@@ -2532,6 +2532,93 @@ IFS= read -r line
     }
 
     #[tokio::test]
+    async fn native_catalog_preparation_is_exclusive_and_cancellation_safe() {
+        use crate::{settings::AgentSettings, tools::native_catalog::CatalogTickets};
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+        use tauri::{webview::PageLoadEvent, Url};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AgentState::new(
+            "catalog-cancellation-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let document = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let url = Url::parse("tauri://localhost/index.html").unwrap();
+        assert!(document.on_navigation(&url));
+        document.on_page_load("main", &url, PageLoadEvent::Started);
+        document.on_page_load("main", &url, PageLoadEvent::Finished);
+        let tickets = CatalogTickets::new(&document);
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let account = worker.enroll().await.unwrap();
+        let first = worker.activate(account).await.unwrap();
+        let session = first.session();
+        worker
+            .add_stdio(
+                session,
+                "local".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), CHILD.into()],
+                "/".into(),
+            )
+            .await
+            .unwrap();
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Ask)
+            .await
+            .unwrap();
+        let old = tickets.prepare(&document, &worker).await.unwrap();
+        let (provider, server) =
+            cancellation_provider(Arc::new(std::sync::atomic::AtomicUsize::new(0))).await;
+        let gate = first.gate();
+        let mut events = gate.subscribe();
+        let (tx, run) = oneshot::channel();
+        worker
+            .submit(Command::Run(
+                session,
+                provider,
+                "question".into(),
+                BTreeSet::from(["local__read".into()]),
+                tx,
+            ))
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.tool, "local__read");
+        // The worker is awaiting Ask and cannot answer the catalog request.
+        let mut preparing = Box::pin(tickets.prepare(&document, &worker));
+        assert!(matches!(
+            preparing.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        assert!(!document.fixture_document_locked());
+        assert!(!tickets.fixture_slot_locked());
+        assert!(worker.signal.try_lock().is_ok());
+        assert!(tickets.prepare(&document, &worker).await.is_err());
+        assert!(tickets.redeem(&document, old, |_| panic!("old ticket")).is_err());
+        drop(preparing);
+        drop(run);
+        // The canceled response receiver cannot install a ticket. A fresh
+        // preparation can complete after the busy worker drains its queue.
+        let live = tickets.prepare(&document, &worker).await.unwrap();
+        tickets.redeem(&document, live, |_| ()).unwrap();
+        let live = tickets.prepare(&document, &worker).await.unwrap();
+        tickets.fixture_poison();
+        assert!(tickets.redeem(&document, live, |_| panic!("poisoned slot")).is_err());
+        assert!(tickets.prepare(&document, &worker).await.is_err());
+        worker.stop().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn abandoned_run_removes_only_its_pending_ask() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
