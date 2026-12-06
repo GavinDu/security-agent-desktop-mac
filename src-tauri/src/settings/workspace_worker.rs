@@ -362,7 +362,7 @@ pub(crate) struct WorkspaceCatalogReceipt {
 }
 
 impl WorkspaceCatalogReceipt {
-    fn ensure_current(&self) -> Result<(), String> {
+    pub(crate) fn ensure_current(&self) -> Result<(), String> {
         let control = self
             .client
             .signal
@@ -1971,6 +1971,121 @@ IFS= read -r line
     }
 
     #[tokio::test]
+    async fn native_catalog_ticket_binds_document_revision_epoch_and_session() {
+        use crate::{settings::AgentSettings, tools::native_catalog::CatalogTickets};
+        use tauri::{webview::PageLoadEvent, Url};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AgentState::new(
+            "catalog-ticket-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let document = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let other = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let url = Url::parse("tauri://localhost/index.html").unwrap();
+        let tickets = CatalogTickets::new(&document);
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        assert!(tickets.prepare(&document, &worker).await.is_err());
+        for host in [&document, &other] {
+            assert!(host.on_navigation(&url));
+            host.on_page_load("main", &url, PageLoadEvent::Started);
+            host.on_page_load("main", &url, PageLoadEvent::Finished);
+        }
+        assert!(tickets.prepare(&document, &worker).await.is_err());
+        let a = worker.enroll().await.unwrap();
+        let b = worker.enroll().await.unwrap();
+        let first = worker.activate(a).await.unwrap();
+        let session = first.session();
+        worker
+            .add_stdio(
+                session,
+                "local".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), CHILD.into()],
+                "/".into(),
+            )
+            .await
+            .unwrap();
+        let empty = tickets.prepare(&document, &worker).await.unwrap();
+        assert_eq!(
+            tickets.redeem(&document, empty, |bytes| bytes).unwrap(),
+            b"[]"
+        );
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Ask)
+            .await
+            .unwrap();
+        let old = tickets.prepare(&document, &worker).await.unwrap();
+        let live = tickets.prepare(&document, &worker).await.unwrap();
+        for id in [old, Uuid::new_v4()] {
+            assert!(tickets
+                .redeem(&document, id, |_| panic!("wrong ticket"))
+                .is_err());
+        }
+        assert!(tickets
+            .redeem(&other, live, |_| panic!("wrong document"))
+            .is_err());
+        assert!(tickets.prepare(&other, &worker).await.is_err());
+        tickets
+            .redeem(&document, live, |bytes| {
+                assert!(document.fixture_document_locked());
+                assert!(tickets.fixture_slot_locked());
+                assert!(worker.signal.try_lock().is_err());
+                let value: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(value.as_array().unwrap().len(), 1);
+                assert_eq!(value[0]["function"]["name"], "local__read");
+            })
+            .unwrap();
+        assert!(tickets
+            .redeem(&document, live, |_| panic!("replay"))
+            .is_err());
+
+        let expired = tickets.prepare(&document, &worker).await.unwrap();
+        tickets.fixture_expire();
+        assert!(tickets
+            .redeem(&document, expired, |_| panic!("expired"))
+            .is_err());
+
+        let stale = tickets.prepare(&document, &worker).await.unwrap();
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Disable)
+            .await
+            .unwrap();
+        assert!(tickets
+            .redeem(&document, stale, |_| panic!("stale revision"))
+            .is_err());
+        let stale = tickets.prepare(&document, &worker).await.unwrap();
+        let second = worker.replace(&first, b).await.unwrap();
+        assert!(tickets
+            .redeem(&document, stale, |_| panic!("stale session"))
+            .is_err());
+        let stale = tickets.prepare(&document, &worker).await.unwrap();
+        second.gate().rotate_after_dispatch().await.unwrap();
+        assert!(tickets
+            .redeem(&document, stale, |_| panic!("stale epoch"))
+            .is_err());
+        let _third = worker.replace(&second, a).await.unwrap();
+        let stale = tickets.prepare(&document, &worker).await.unwrap();
+        assert!(document.on_navigation(&url));
+        assert!(tickets
+            .redeem(&document, stale, |_| panic!("reloaded"))
+            .is_err());
+        assert!(tickets.prepare(&document, &worker).await.is_err());
+
+        let terminal = CatalogTickets::new(&other);
+        let stale = terminal.prepare(&other, &worker).await.unwrap();
+        worker.stop().await.unwrap();
+        assert!(terminal
+            .redeem(&other, stale, |_| panic!("shutdown"))
+            .is_err());
+        assert!(terminal.prepare(&other, &worker).await.is_err());
+    }
+
+    #[tokio::test]
     async fn connector_refresh_and_remove_are_exact_session_operations() {
         let dir = tempfile::tempdir().unwrap();
         let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
@@ -2432,6 +2547,99 @@ IFS= read -r line
             }))).await.unwrap();
         });
         (Arc::new(LocalModelProvider::for_test(address)), server)
+    }
+
+    #[tokio::test]
+    async fn native_catalog_preparation_is_exclusive_and_cancellation_safe() {
+        use crate::{settings::AgentSettings, tools::native_catalog::CatalogTickets};
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+        use tauri::{webview::PageLoadEvent, Url};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AgentState::new(
+            "catalog-cancellation-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let document = Arc::new(NativeFileHost::new(Arc::clone(&state.registry)));
+        let url = Url::parse("tauri://localhost/index.html").unwrap();
+        assert!(document.on_navigation(&url));
+        document.on_page_load("main", &url, PageLoadEvent::Started);
+        document.on_page_load("main", &url, PageLoadEvent::Finished);
+        let tickets = CatalogTickets::new(&document);
+        let mut worker = WorkspaceWorker::start(dir.path().to_owned(), Fixture::default())
+            .await
+            .unwrap();
+        let account = worker.enroll().await.unwrap();
+        let first = worker.activate(account).await.unwrap();
+        let session = first.session();
+        worker
+            .add_stdio(
+                session,
+                "local".into(),
+                "/bin/sh".into(),
+                vec!["-c".into(), CHILD.into()],
+                "/".into(),
+            )
+            .await
+            .unwrap();
+        worker
+            .set_policy(session, "local__read".into(), McpPolicy::Ask)
+            .await
+            .unwrap();
+        let old = tickets.prepare(&document, &worker).await.unwrap();
+        let (provider, server) =
+            cancellation_provider(Arc::new(std::sync::atomic::AtomicUsize::new(0))).await;
+        let gate = first.gate();
+        let mut events = gate.subscribe();
+        let (tx, run) = oneshot::channel();
+        worker
+            .submit(Command::Run(
+                session,
+                provider,
+                "question".into(),
+                BTreeSet::from(["local__read".into()]),
+                tx,
+            ))
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.tool, "local__read");
+        // The worker is awaiting Ask and cannot answer the catalog request.
+        let mut preparing = Box::pin(tickets.prepare(&document, &worker));
+        assert!(matches!(
+            preparing
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        assert!(!document.fixture_document_locked());
+        assert!(!tickets.fixture_slot_locked());
+        assert!(worker.signal.try_lock().is_ok());
+        assert!(tickets.prepare(&document, &worker).await.is_err());
+        assert!(tickets
+            .redeem(&document, old, |_| panic!("old ticket"))
+            .is_err());
+        drop(preparing);
+        drop(run);
+        // The canceled response receiver cannot install a ticket. A fresh
+        // preparation can complete after the busy worker drains its queue.
+        let live = tickets.prepare(&document, &worker).await.unwrap();
+        tickets.redeem(&document, live, |_| ()).unwrap();
+        let live = tickets.prepare(&document, &worker).await.unwrap();
+        tickets.fixture_poison();
+        assert!(tickets
+            .redeem(&document, live, |_| panic!("poisoned slot"))
+            .is_err());
+        assert!(tickets.prepare(&document, &worker).await.is_err());
+        worker.stop().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
