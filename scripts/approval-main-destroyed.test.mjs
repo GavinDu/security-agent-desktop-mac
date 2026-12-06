@@ -23,7 +23,7 @@ test('only real native main window destruction latches approval shutdown (#215)'
   const invokes = app.slice(app.indexOf('.invoke_handler('), app.indexOf('.on_window_event('));
   assert.doesNotMatch(invokes, /begin_shutdown|cancel_pending_for_shutdown|is_trusted_main_destroyed/);
   assert.match(app, /matches!\(&event, tauri::RunEvent::Exit\)/);
-  assert.match(app, /\.emit_to\("main", "security-agent:\/\/tool-approval", event\)/);
+  assert.match(app, /\.emit_to\("main", "security-agent:\/\/tool-approval", \(\)\)/);
 });
 
 test('main-only predicate is tested for Destroyed, Focused, and foreign window (#215)', async () => {
