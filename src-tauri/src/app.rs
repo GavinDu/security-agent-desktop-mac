@@ -32,6 +32,53 @@ fn stop_workspace(app: &tauri::AppHandle) {
     }
 }
 
+// One process-owned producer. Hints do not carry approval authority; the
+// original verified document and session must still admit each emission.
+#[cfg(target_os = "macos")]
+async fn forward_workspace_approval_wakeups(
+    app: tauri::AppHandle,
+    document: Arc<tools::native_host::NativeFileHost>,
+    client: crate::settings::workspace_worker::WorkspaceClient,
+) {
+    use std::time::Duration;
+
+    let emit = || {
+        let _ = app.emit_to("main", "security-agent://workspace-approval", ());
+    };
+    while !document.workspace_document_closed() {
+        let signal = match client.current_signal() {
+            Ok(Some(signal)) => signal,
+            Ok(None) => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            Err(_) => break,
+        };
+        if let Ok(mut subscription) = client
+            .approval_lease(&signal)
+            .and_then(|lease| lease.subscribe())
+        {
+            // Cover an Ask that arrived before subscription. Idle timeout
+            // afterwards is only a retirement check, not a UI wakeup.
+            if subscription.publish_native_wakeup(&document, emit).is_ok() {
+                while !document.workspace_document_closed() {
+                    match subscription.wait_hint().await {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            if subscription.publish_native_wakeup(&document, emit).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        // Avoid a busy loop when selection is changing or unavailable.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
@@ -182,6 +229,21 @@ pub fn run() {
             tray::install(app)?;
             #[cfg(target_os = "macos")]
             crate::activation::install(app.handle()).map_err(std::io::Error::other)?;
+
+            #[cfg(target_os = "macos")]
+            {
+                use crate::settings::workspace_worker::WorkspaceHost;
+                let client = app
+                    .state::<WorkspaceHost>()
+                    .client()
+                    .map_err(std::io::Error::other)?;
+                let document = Arc::clone(&app.state::<Arc<tools::native_host::NativeFileHost>>());
+                tauri::async_runtime::spawn(forward_workspace_approval_wakeups(
+                    app.handle().clone(),
+                    document,
+                    client,
+                ));
+            }
 
             let mut approvals = state.gate.subscribe();
             let handle = app.handle().clone();
