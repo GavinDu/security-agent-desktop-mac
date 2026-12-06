@@ -295,6 +295,33 @@ impl WorkspaceApprovalLease {
 }
 
 impl WorkspaceApprovalSubscription {
+    /// Wait for a refresh hint without retaining any synchronous locks.
+    /// Timeout is not a notification; it only bounds retirement detection.
+    pub(crate) async fn wait_hint(&mut self) -> Result<bool, String> {
+        self.lease.ensure_current()?;
+        match tokio::time::timeout(std::time::Duration::from_secs(5), self.events.recv()).await {
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                Err("Workspace approval subscription closed".into())
+            }
+            Ok(_) => Ok(true),
+            Err(_) => {
+                self.lease.ensure_current()?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Acquire the document fence before workspace control and gate locks.
+    /// A queued hint alone never permits publication.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn publish_native_wakeup<T>(
+        &self,
+        document: &NativeFileHost,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        document.with_workspace_document(|| self.lease.publish_wakeup(publish))
+    }
+
     /// Forward only a unit-like refresh hint, not the received event or a
     /// cloned pending snapshot. Lag and idle timeout can safely refresh.
     /// The bounded callback must not await, enqueue metadata or re-enter.
