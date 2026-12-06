@@ -1972,10 +1972,7 @@ IFS= read -r line
 
     #[tokio::test]
     async fn native_catalog_ticket_binds_document_revision_epoch_and_session() {
-        use crate::{
-            settings::AgentSettings,
-            tools::native_catalog::CatalogTickets,
-        };
+        use crate::{settings::AgentSettings, tools::native_catalog::CatalogTickets};
         use tauri::{webview::PageLoadEvent, Url};
 
         let dir = tempfile::tempdir().unwrap();
@@ -2014,7 +2011,10 @@ IFS= read -r line
             .await
             .unwrap();
         let empty = tickets.prepare(&document, &worker).await.unwrap();
-        assert_eq!(tickets.redeem(&document, empty, |bytes| bytes).unwrap(), b"[]");
+        assert_eq!(
+            tickets.redeem(&document, empty, |bytes| bytes).unwrap(),
+            b"[]"
+        );
         worker
             .set_policy(session, "local__read".into(), McpPolicy::Ask)
             .await
@@ -2022,9 +2022,13 @@ IFS= read -r line
         let old = tickets.prepare(&document, &worker).await.unwrap();
         let live = tickets.prepare(&document, &worker).await.unwrap();
         for id in [old, Uuid::new_v4()] {
-            assert!(tickets.redeem(&document, id, |_| panic!("wrong ticket")).is_err());
+            assert!(tickets
+                .redeem(&document, id, |_| panic!("wrong ticket"))
+                .is_err());
         }
-        assert!(tickets.redeem(&other, live, |_| panic!("wrong document")).is_err());
+        assert!(tickets
+            .redeem(&other, live, |_| panic!("wrong document"))
+            .is_err());
         assert!(tickets.prepare(&other, &worker).await.is_err());
         tickets
             .redeem(&document, live, |bytes| {
@@ -2036,34 +2040,48 @@ IFS= read -r line
                 assert_eq!(value[0]["function"]["name"], "local__read");
             })
             .unwrap();
-        assert!(tickets.redeem(&document, live, |_| panic!("replay")).is_err());
+        assert!(tickets
+            .redeem(&document, live, |_| panic!("replay"))
+            .is_err());
 
         let expired = tickets.prepare(&document, &worker).await.unwrap();
         tickets.fixture_expire();
-        assert!(tickets.redeem(&document, expired, |_| panic!("expired")).is_err());
+        assert!(tickets
+            .redeem(&document, expired, |_| panic!("expired"))
+            .is_err());
 
         let stale = tickets.prepare(&document, &worker).await.unwrap();
         worker
             .set_policy(session, "local__read".into(), McpPolicy::Disable)
             .await
             .unwrap();
-        assert!(tickets.redeem(&document, stale, |_| panic!("stale revision")).is_err());
+        assert!(tickets
+            .redeem(&document, stale, |_| panic!("stale revision"))
+            .is_err());
         let stale = tickets.prepare(&document, &worker).await.unwrap();
         let second = worker.replace(&first, b).await.unwrap();
-        assert!(tickets.redeem(&document, stale, |_| panic!("stale session")).is_err());
+        assert!(tickets
+            .redeem(&document, stale, |_| panic!("stale session"))
+            .is_err());
         let stale = tickets.prepare(&document, &worker).await.unwrap();
         second.gate().rotate_after_dispatch().await.unwrap();
-        assert!(tickets.redeem(&document, stale, |_| panic!("stale epoch")).is_err());
+        assert!(tickets
+            .redeem(&document, stale, |_| panic!("stale epoch"))
+            .is_err());
         let _third = worker.replace(&second, a).await.unwrap();
         let stale = tickets.prepare(&document, &worker).await.unwrap();
         assert!(document.on_navigation(&url));
-        assert!(tickets.redeem(&document, stale, |_| panic!("reloaded")).is_err());
+        assert!(tickets
+            .redeem(&document, stale, |_| panic!("reloaded"))
+            .is_err());
         assert!(tickets.prepare(&document, &worker).await.is_err());
 
         let terminal = CatalogTickets::new(&other);
         let stale = terminal.prepare(&other, &worker).await.unwrap();
         worker.stop().await.unwrap();
-        assert!(terminal.redeem(&other, stale, |_| panic!("shutdown")).is_err());
+        assert!(terminal
+            .redeem(&other, stale, |_| panic!("shutdown"))
+            .is_err());
         assert!(terminal.prepare(&other, &worker).await.is_err());
     }
 
@@ -2596,14 +2614,18 @@ IFS= read -r line
         // The worker is awaiting Ask and cannot answer the catalog request.
         let mut preparing = Box::pin(tickets.prepare(&document, &worker));
         assert!(matches!(
-            preparing.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            preparing
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
             Poll::Pending
         ));
         assert!(!document.fixture_document_locked());
         assert!(!tickets.fixture_slot_locked());
         assert!(worker.signal.try_lock().is_ok());
         assert!(tickets.prepare(&document, &worker).await.is_err());
-        assert!(tickets.redeem(&document, old, |_| panic!("old ticket")).is_err());
+        assert!(tickets
+            .redeem(&document, old, |_| panic!("old ticket"))
+            .is_err());
         drop(preparing);
         drop(run);
         // The canceled response receiver cannot install a ticket. A fresh
@@ -2612,7 +2634,9 @@ IFS= read -r line
         tickets.redeem(&document, live, |_| ()).unwrap();
         let live = tickets.prepare(&document, &worker).await.unwrap();
         tickets.fixture_poison();
-        assert!(tickets.redeem(&document, live, |_| panic!("poisoned slot")).is_err());
+        assert!(tickets
+            .redeem(&document, live, |_| panic!("poisoned slot"))
+            .is_err());
         assert!(tickets.prepare(&document, &worker).await.is_err());
         worker.stop().await.unwrap();
         server.abort();
