@@ -29,9 +29,14 @@ const DOCUMENT: &str =
     r#"<!doctype html><meta charset="utf-8"><script src="/approval-probe.js"></script>"#;
 const SCRIPT: &str = r#"
 const prepare = () => window.__TAURI_INTERNALS__.invoke('prepare_workspace_approvals');
+const prepareCatalog = () => window.__TAURI_INTERNALS__.invoke('prepare_workspace_catalog');
 const decide = (decisionToken, id, allow) =>
   window.__TAURI_INTERNALS__.invoke('respond_workspace_approval', {decisionToken, id, allow});
 const redeem = (ticket, suffix = '') => fetch('security-agent-file://localhost/approval' + suffix, {
+  method:'POST', credentials:'omit', cache:'no-store',
+  headers:{'Content-Type':'text/plain'}, body:ticket
+});
+const redeemCatalog = ticket => fetch('security-agent-file://localhost/catalog', {
   method:'POST', credentials:'omit', cache:'no-store',
   headers:{'Content-Type':'text/plain'}, body:ticket
 });
@@ -75,6 +80,14 @@ window.startApprovalProbe = async () => {
     stage = 'fresh';
     const fresh = await redeem(await prepare());
     if (!fresh.ok || (await fresh.json()).requests.length !== 0) throw Error();
+    stage = 'catalog';
+    const catalogTicket = await prepareCatalog();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(catalogTicket)) throw Error();
+    const catalog = await redeemCatalog(catalogTicket);
+    if (!catalog.ok || catalog.headers.get('cache-control') !== 'no-store' ||
+        !Array.isArray(await catalog.json())) throw Error();
+    stage = 'catalog-replay';
+    if ((await redeemCatalog(catalogTicket)).status !== 403) throw Error();
     stage = 'reload-save';
     const retained = await prepare();
     if (!(await fetch('/approval-probe-save', {method:'POST', cache:'no-store',
@@ -244,9 +257,11 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
         .manage(state)
         .manage(WorkspaceHost::new(worker))
         .manage(native_approval::ApprovalTickets::default())
+        .manage(super::native_catalog::CatalogTickets::new(&host))
         .manage(Arc::clone(&host))
         .invoke_handler(tauri::generate_handler![
             super::commands::prepare_workspace_approvals,
+            super::commands::prepare_workspace_catalog,
             super::commands::respond_workspace_approval
         ])
         .register_asynchronous_uri_scheme_protocol("tauri", move |ctx, request, responder| {
@@ -399,6 +414,12 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                         .current_epoch()
                         .is_ok_and(|epoch| epoch != active.epoch)
                 });
+                if request.uri().path() == "/catalog" {
+                    super::native_catalog::redeem(ctx, request, |response| {
+                        responder.respond(response);
+                    });
+                    return;
+                }
                 native_approval::redeem(ctx, request, |response| {
                     let status = response.status();
                     if trusted_document && status == StatusCode::OK {
