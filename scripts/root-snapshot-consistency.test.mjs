@@ -80,7 +80,7 @@ test('readback begun during pending mutation cannot publish, failures can recove
 test('trusted UI only takes new Grant roots from currently acknowledged state (#158)', () => {
   const refresh = ui.slice(ui.indexOf('async function refresh()'), ui.indexOf('async function respond('));
   const update = ui.slice(ui.indexOf('async function updateRoots('), ui.indexOf("el('refresh').addEventListener"));
-  assert.match(ui, /import \{ RootSnapshotCoordinator \} from '\.\.\/bridges\/root-snapshot';/);
+  assert.match(ui, /import \{ RootSnapshotCoordinator, withReadbackDeadline \} from '\.\.\/bridges\/root-snapshot';/);
   assert.match(refresh, /rootSnapshots.beginRefresh\(\)/);
   assert.match(refresh, /grantRootButton.disabled = true;[\s\S]*?clearRootsButton.disabled = !rootSnapshots.canRevoke;/);
   assert.match(refresh, /rootSnapshots.applyRefresh\(rootEpoch, settings.allowed_roots, settings.root_revision\)/);
