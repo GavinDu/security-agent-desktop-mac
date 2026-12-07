@@ -80,12 +80,14 @@ window.startApprovalProbe = async () => {
     stage = 'fresh';
     const fresh = await redeem(await prepare());
     if (!fresh.ok || (await fresh.json()).requests.length !== 0) throw Error();
-    stage = 'catalog';
+    stage = 'catalog-ticket';
     const catalogTicket = await prepareCatalog();
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(catalogTicket)) throw Error();
+    stage = 'catalog-fetch';
     const catalog = await redeemCatalog(catalogTicket);
-    if (!catalog.ok || catalog.headers.get('cache-control') !== 'no-store' ||
-        !Array.isArray(await catalog.json())) throw Error();
+    if (!catalog.ok || catalog.headers.get('cache-control') !== 'no-store') throw Error();
+    stage = 'catalog-body';
+    if (!Array.isArray(await catalog.json())) throw Error();
     stage = 'catalog-replay';
     if ((await redeemCatalog(catalogTicket)).status !== 403) throw Error();
     stage = 'reload-save';
