@@ -479,7 +479,7 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                     }
                     _ => {
                         if url.path().starts_with("/approval-fail-") {
-                            eprintln!("approval probe: fixed JS stage failed");
+                            eprintln!("approval probe: fixed JS stage failed at {}", url.path());
                             handle.exit(1);
                         }
                         false
