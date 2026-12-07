@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+use axum::http::{Request, Response};
 
 const DENIED: &str = "Workspace catalog unavailable";
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -110,6 +111,23 @@ impl CatalogTickets {
             .map_err(|_| DENIED.into())
     }
 
+    pub(crate) fn dispatch(
+        &self,
+        document: &Arc<NativeFileHost>,
+        label: &str,
+        trusted: bool,
+        request: &Request<Vec<u8>>,
+        respond: impl FnOnce(Response<Vec<u8>>),
+    ) {
+        super::native_route::dispatch_catalog(
+            label,
+            trusted,
+            request,
+            |id, handoff| self.redeem(document, id, |bytes| handoff(bytes)),
+            respond,
+        );
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture_slot_locked(&self) -> bool {
         self.slot.try_lock().is_err()
@@ -148,6 +166,56 @@ impl Write for BoundedBytes {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn prepare(window: &tauri::WebviewWindow) -> Result<String, String> {
+    use crate::settings::workspace_worker::WorkspaceHost;
+    use std::sync::Arc;
+    use tauri::Manager;
+    const DENIED: &str = "Workspace catalog unavailable";
+    crate::navigation::ensure_privileged_webview(window).map_err(|_| DENIED)?;
+    let app = window.app_handle();
+    let document = app.try_state::<Arc<NativeFileHost>>().ok_or(DENIED)?;
+    let host = app.try_state::<WorkspaceHost>().ok_or(DENIED)?;
+    let tickets = app.try_state::<CatalogTickets>().ok_or(DENIED)?;
+    let client = host.client().map_err(|_| DENIED)?;
+    tickets
+        .prepare(&document, &client)
+        .await
+        .map(|id| id.to_string())
+        .map_err(|_| DENIED.into())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn redeem(
+    ctx: tauri::UriSchemeContext<'_, tauri::Wry>,
+    request: Request<Vec<u8>>,
+    respond: impl FnOnce(Response<Vec<u8>>),
+) {
+    use std::sync::Arc;
+    use tauri::Manager;
+    const DENIED: &str = "Workspace catalog unavailable";
+    let label = ctx.webview_label();
+    let app = ctx.app_handle();
+    let trusted = label == "main"
+        && app
+            .get_webview_window("main")
+            .is_some_and(|window| crate::navigation::ensure_privileged_webview(&window).is_ok());
+    if let (Some(document), Some(tickets)) = (
+        app.try_state::<Arc<NativeFileHost>>(),
+        app.try_state::<CatalogTickets>(),
+    ) {
+        tickets.dispatch(&document, label, trusted, &request, respond);
+    } else {
+        super::native_route::dispatch_catalog(
+            label,
+            false,
+            &request,
+            |_, _| Err(DENIED.into()),
+            respond,
+        );
     }
 }
 
