@@ -174,18 +174,44 @@ pub(crate) async fn prepare(window: &tauri::WebviewWindow) -> Result<String, Str
     use crate::settings::workspace_worker::WorkspaceHost;
     use std::sync::Arc;
     use tauri::Manager;
-    const DENIED: &str = "Workspace catalog unavailable";
-    crate::navigation::ensure_privileged_webview(window).map_err(|_| DENIED)?;
+
+    if crate::navigation::ensure_privileged_webview(window).is_err() {
+        #[cfg(feature = "native-webkit-fixture")]
+        eprintln!("catalog prepare diagnostic: trusted WebView validation failed");
+        return Err(DENIED.into());
+    }
     let app = window.app_handle();
-    let document = app.try_state::<Arc<NativeFileHost>>().ok_or(DENIED)?;
-    let host = app.try_state::<WorkspaceHost>().ok_or(DENIED)?;
-    let tickets = app.try_state::<CatalogTickets>().ok_or(DENIED)?;
-    let client = host.client().map_err(|_| DENIED)?;
+    let Some(document) = app.try_state::<Arc<NativeFileHost>>() else {
+        #[cfg(feature = "native-webkit-fixture")]
+        eprintln!("catalog prepare diagnostic: NativeFileHost state missing");
+        return Err(DENIED.into());
+    };
+    let Some(host) = app.try_state::<WorkspaceHost>() else {
+        #[cfg(feature = "native-webkit-fixture")]
+        eprintln!("catalog prepare diagnostic: WorkspaceHost state missing");
+        return Err(DENIED.into());
+    };
+    let Some(tickets) = app.try_state::<CatalogTickets>() else {
+        #[cfg(feature = "native-webkit-fixture")]
+        eprintln!("catalog prepare diagnostic: CatalogTickets state missing");
+        return Err(DENIED.into());
+    };
+    let client = host.client().map_err(|error| {
+        #[cfg(feature = "native-webkit-fixture")]
+        eprintln!("catalog prepare diagnostic: WorkspaceHost client failed: {error}");
+        let _ = error;
+        DENIED
+    })?;
     tickets
         .prepare(&document, &client)
         .await
         .map(|id| id.to_string())
-        .map_err(|_| DENIED.into())
+        .map_err(|error| {
+            #[cfg(feature = "native-webkit-fixture")]
+            eprintln!("catalog prepare diagnostic: ticket preparation failed: {error}");
+            let _ = error;
+            DENIED.into()
+        })
 }
 
 #[cfg(target_os = "macos")]
