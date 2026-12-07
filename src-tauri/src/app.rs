@@ -199,6 +199,7 @@ pub fn run() {
                 app.manage(WorkspaceHost::new(worker));
                 app.manage(tools::native_approval::ApprovalTickets::default());
                 app.manage(tools::native_catalog::CatalogTickets::new(&native_host));
+                app.manage(tools::native_catalog::CatalogTickets::new(&native_host));
             }
 
             // Tauri's default auto-created window lacks a navigation hook.
