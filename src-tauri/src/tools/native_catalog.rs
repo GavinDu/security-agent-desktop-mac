@@ -1,4 +1,5 @@
 //! Trusted-only, document-scoped catalog delivery broker. No public route.
+use axum::http::{Request, Response};
 use super::native_host::NativeFileHost;
 use crate::settings::workspace_worker::{WorkspaceCatalogReceipt, WorkspaceClient};
 use std::{
@@ -7,7 +8,6 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-use axum::http::{Request, Response};
 
 const DENIED: &str = "Workspace catalog unavailable";
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(3);
