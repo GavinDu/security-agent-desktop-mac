@@ -327,6 +327,17 @@ mod tests {
         let mut request = valid();
         request.headers_mut().append(header::ORIGIN, TRUSTED_ORIGIN.parse().unwrap());
         denied("main", true, request);
+        for credential in [header::AUTHORIZATION, header::COOKIE] {
+            let mut request = valid();
+            request.headers_mut().insert(credential, "secret".parse().unwrap());
+            denied("main", true, request);
+        }
+        let mut request = valid();
+        request.headers_mut().remove(header::CONTENT_TYPE);
+        denied("main", true, request);
+        let mut request = valid();
+        request.headers_mut().append(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        denied("main", true, request);
         for method in [Method::GET, Method::OPTIONS, Method::PUT] {
             let mut request = valid();
             *request.method_mut() = method;
