@@ -1,7 +1,7 @@
 //! Trusted-only, document-scoped catalog delivery broker. No public route.
-use axum::http::{Request, Response};
 use super::native_host::NativeFileHost;
 use crate::settings::workspace_worker::{WorkspaceCatalogReceipt, WorkspaceClient};
+use axum::http::{Request, Response};
 use std::{
     io::{self, Write},
     sync::{Arc, Mutex, Weak},
