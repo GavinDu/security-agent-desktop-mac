@@ -90,9 +90,7 @@ pub fn run() {
                     responder.respond(response)
                 });
             } else if request.uri().path() == "/catalog" {
-                tools::native_catalog::redeem(ctx, request, |response| {
-                    responder.respond(response)
-                });
+                tools::native_catalog::redeem(ctx, request, |response| responder.respond(response));
             } else {
                 tools::native_transport::redeem(ctx, request, |response| {
                     responder.respond(response)
