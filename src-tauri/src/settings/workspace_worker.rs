@@ -2042,7 +2042,10 @@ IFS= read -r line
             assert!(tickets.fixture_slot_locked());
             assert!(worker.signal.try_lock().is_err());
             assert_eq!(reply.status(), axum::http::StatusCode::OK);
-            assert_eq!(reply.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                reply.headers()[axum::http::header::CACHE_CONTROL],
+                "no-store"
+            );
             let value: Value = serde_json::from_slice(reply.body()).unwrap();
             assert_eq!(value.as_array().unwrap().len(), 1);
             assert_eq!(value[0]["function"]["name"], "local__read");
