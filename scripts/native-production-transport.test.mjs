@@ -20,7 +20,9 @@ test('native file command is opaque-only and the original unfenced invoke remain
 test('native response uses the host-owned session and real synchronous responder', () => {
   assert.match(app, /register_asynchronous_uri_scheme_protocol\(\s*"security-agent-file"/);
   assert.match(app, /native_transport::redeem\(ctx, request, \|response\| \{\s*responder\.respond\(response\)\s*\}\)/);
-  assert.match(app, /if request\.uri\(\)\.path\(\) == "\/approval" \{\s*tools::native_approval::redeem\(ctx, request, \|response\| \{\s*responder\.respond\(response\)\s*\}\);\s*\} else \{/);
+  assert.match(app, /if request\\.uri\\(\\)\\.path\\(\\) == "\\/approval"[\\s\\S]*?else if request\\.uri\\(\\)\\.path\\(\\) == "\\/catalog"[\\s\\S]*?native_catalog::redeem[\\s\\S]*?else \\{/);
+  assert.match(commands, /pub async fn prepare_workspace_catalog\\(window: WebviewWindow\\) -> Result<String, String>/);
+  assert.match(app, /tools::commands::prepare_workspace_catalog,/);
   assert.match(transport, /ensure_privileged_webview\(window\)/);
   assert.match(transport, /session.redeem\(label, true, &request, respond\)/);
   assert.match(transport, /native_route::dispatch\(\s*label,\s*false/);
