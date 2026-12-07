@@ -158,7 +158,11 @@ pub(crate) fn dispatch_catalog(
     respond: impl FnOnce(Response<Vec<u8>>),
 ) {
     let Some(ticket) = request_ticket("/catalog", webview_label, trusted_document, request) else {
-        respond(response(StatusCode::FORBIDDEN, CATALOG_DENIED.to_vec(), false));
+        respond(response(
+            StatusCode::FORBIDDEN,
+            CATALOG_DENIED.to_vec(),
+            false,
+        ));
         return;
     };
     let mut responder = Some(respond);
@@ -168,7 +172,11 @@ pub(crate) fn dispatch_catalog(
         }
     });
     if let Some(respond) = responder {
-        respond(response(StatusCode::FORBIDDEN, CATALOG_DENIED.to_vec(), true));
+        respond(response(
+            StatusCode::FORBIDDEN,
+            CATALOG_DENIED.to_vec(),
+            true,
+        ));
     }
 }
 
@@ -289,22 +297,30 @@ mod tests {
     #[test]
     fn strict_catalog_route_rejects_untrusted_requests_before_ticket_redemption() {
         let id = Uuid::new_v4();
-        let valid = || Request::builder()
-            .method(Method::POST)
-            .uri(CATALOG_URI)
-            .header(header::ORIGIN, TRUSTED_ORIGIN)
-            .header(header::CONTENT_TYPE, "text/plain;charset=UTF-8")
-            .body(id.to_string().into_bytes())
-            .unwrap();
+        let valid = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri(CATALOG_URI)
+                .header(header::ORIGIN, TRUSTED_ORIGIN)
+                .header(header::CONTENT_TYPE, "text/plain;charset=UTF-8")
+                .body(id.to_string().into_bytes())
+                .unwrap()
+        };
         let denied = |label: &str, trusted: bool, request: Request<Vec<u8>>| {
-            dispatch_catalog(label, trusted, &request, |_, _| {
-                panic!("untrusted catalog request must not redeem")
-            }, |reply| {
-                assert_eq!(reply.status(), StatusCode::FORBIDDEN);
-                assert_eq!(reply.body(), CATALOG_DENIED);
-                assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
-                assert!(!reply.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
-            });
+            dispatch_catalog(
+                label,
+                trusted,
+                &request,
+                |_, _| panic!("untrusted catalog request must not redeem"),
+                |reply| {
+                    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+                    assert_eq!(reply.body(), CATALOG_DENIED);
+                    assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+                    assert!(!reply
+                        .headers()
+                        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+                },
+            );
         };
         denied("other", true, valid());
         denied("main", false, valid());
@@ -321,22 +337,30 @@ mod tests {
         }
         for origin in ["null", "https://example.com", "tauri://localhost.evil"] {
             let mut request = valid();
-            request.headers_mut().insert(header::ORIGIN, origin.parse().unwrap());
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, origin.parse().unwrap());
             denied("main", true, request);
         }
         let mut request = valid();
-        request.headers_mut().append(header::ORIGIN, TRUSTED_ORIGIN.parse().unwrap());
+        request
+            .headers_mut()
+            .append(header::ORIGIN, TRUSTED_ORIGIN.parse().unwrap());
         denied("main", true, request);
         for credential in [header::AUTHORIZATION, header::COOKIE] {
             let mut request = valid();
-            request.headers_mut().insert(credential, "secret".parse().unwrap());
+            request
+                .headers_mut()
+                .insert(credential, "secret".parse().unwrap());
             denied("main", true, request);
         }
         let mut request = valid();
         request.headers_mut().remove(header::CONTENT_TYPE);
         denied("main", true, request);
         let mut request = valid();
-        request.headers_mut().append(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        request
+            .headers_mut()
+            .append(header::CONTENT_TYPE, "text/plain".parse().unwrap());
         denied("main", true, request);
         for method in [Method::GET, Method::OPTIONS, Method::PUT] {
             let mut request = valid();
@@ -362,21 +386,30 @@ mod tests {
             .header(header::CONTENT_TYPE, "text/plain")
             .body(id.to_string().into_bytes())
             .unwrap();
-        dispatch_catalog("main", true, &request, |ticket, handoff| {
-            assert_eq!(ticket, id);
-            inside.set(true);
-            handoff(b"[{\"function\":{\"name\":\"local__read\"}}]".to_vec());
-            assert!(delivered.get());
-            inside.set(false);
-            Ok(())
-        }, |reply| {
-            assert!(inside.get());
-            assert!(!delivered.replace(true));
-            assert_eq!(reply.status(), StatusCode::OK);
-            assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
-            assert_eq!(reply.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], TRUSTED_ORIGIN);
-            assert_eq!(reply.body(), b"[{\"function\":{\"name\":\"local__read\"}}]");
-        });
+        dispatch_catalog(
+            "main",
+            true,
+            &request,
+            |ticket, handoff| {
+                assert_eq!(ticket, id);
+                inside.set(true);
+                handoff(b"[{\"function\":{\"name\":\"local__read\"}}]".to_vec());
+                assert!(delivered.get());
+                inside.set(false);
+                Ok(())
+            },
+            |reply| {
+                assert!(inside.get());
+                assert!(!delivered.replace(true));
+                assert_eq!(reply.status(), StatusCode::OK);
+                assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+                assert_eq!(
+                    reply.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                    TRUSTED_ORIGIN
+                );
+                assert_eq!(reply.body(), b"[{\"function\":{\"name\":\"local__read\"}}]");
+            },
+        );
         assert!(delivered.get());
     }
 
