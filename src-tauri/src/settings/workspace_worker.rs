@@ -2030,16 +2030,23 @@ IFS= read -r line
             .redeem(&other, live, |_| panic!("wrong document"))
             .is_err());
         assert!(tickets.prepare(&other, &worker).await.is_err());
-        tickets
-            .redeem(&document, live, |bytes| {
-                assert!(document.fixture_document_locked());
-                assert!(tickets.fixture_slot_locked());
-                assert!(worker.signal.try_lock().is_err());
-                let value: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(value.as_array().unwrap().len(), 1);
-                assert_eq!(value[0]["function"]["name"], "local__read");
-            })
+        let request = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("security-agent-file://localhost/catalog")
+            .header(axum::http::header::ORIGIN, "tauri://localhost")
+            .header(axum::http::header::CONTENT_TYPE, "text/plain")
+            .body(live.to_string().into_bytes())
             .unwrap();
+        tickets.dispatch(&document, "main", true, &request, |reply| {
+            assert!(document.fixture_document_locked());
+            assert!(tickets.fixture_slot_locked());
+            assert!(worker.signal.try_lock().is_err());
+            assert_eq!(reply.status(), axum::http::StatusCode::OK);
+            assert_eq!(reply.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+            let value: Value = serde_json::from_slice(reply.body()).unwrap();
+            assert_eq!(value.as_array().unwrap().len(), 1);
+            assert_eq!(value[0]["function"]["name"], "local__read");
+        });
         assert!(tickets
             .redeem(&document, live, |_| panic!("replay"))
             .is_err());
