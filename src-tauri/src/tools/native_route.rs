@@ -7,6 +7,8 @@ use uuid::Uuid;
 const TRUSTED_ORIGIN: &str = "tauri://localhost";
 #[cfg(test)]
 const REDEEM_URI: &str = "security-agent-file://localhost/redeem";
+#[cfg(test)]
+const CATALOG_URI: &str = "security-agent-file://localhost/catalog";
 const DENIED: &[u8] = br#"{"error":"File read authorization changed"}"#;
 const CATALOG_DENIED: &[u8] = br#"{"error":"Workspace catalog unavailable"}"#;
 
