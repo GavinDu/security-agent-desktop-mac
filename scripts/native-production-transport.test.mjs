@@ -27,7 +27,7 @@ test('native response uses the host-owned session and real synchronous responder
   assert.match(app, /tools::native_catalog::redeem/);
   assert.match(commands, /pub async fn prepare_workspace_catalog/);
   assert.match(app, /tools::commands::prepare_workspace_catalog,/);
-  assert.match(commands, /pub async fn prepare_workspace_catalog\\(window: WebviewWindow\\) -> Result<String, String>/);
+  assert.ok(commands.includes("pub async fn prepare_workspace_catalog(window: WebviewWindow) -> Result<String, String>"));
   assert.match(app, /tools::commands::prepare_workspace_catalog,/);
   assert.match(transport, /ensure_privileged_webview\(window\)/);
   assert.match(transport, /session.redeem\(label, true, &request, respond\)/);
