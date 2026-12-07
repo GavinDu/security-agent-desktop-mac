@@ -1,5 +1,6 @@
+import { listen } from '@tauri-apps/api/event';
 import { mountApprovalInbox } from './approval-inbox';
-import { mountWorkspaceApprovalPanel } from './workspace-approval-panel';
+import { mountWorkspaceApprovalPanel, mountWorkspaceWakeHints } from './workspace-approval-panel';
 import { createWorkspaceApprovalReview } from '../bridges/workspace-approval';
 import { mountLocalChat } from './local-chat';
 import { connectorBridge } from '../bridges/connectors';
@@ -13,6 +14,10 @@ const el = (id: string): HTMLElement => {
   return element;
 };
 const workspacePanel = mountWorkspaceApprovalPanel(createWorkspaceApprovalReview());
+// The event is a unit hint, not an authoritative preview or decision.
+mountWorkspaceWakeHints(window,
+  hint => listen('security-agent://workspace-approval', hint),
+  () => workspacePanel.wakeHint());
 const rootInput = el('rootPath') as HTMLInputElement;
 const grantRootButton = el('grantRoot') as HTMLButtonElement;
 const clearRootsButton = el('clearRoots') as HTMLButtonElement;
