@@ -73,13 +73,9 @@ window.startApprovalProbe = async () => {
         await decide(token, reject, false) !== true) throw Error();
     stage = 'replay';
     if (!await denied(ticket)) throw Error();
-    stage = 'rotate';
-    const stale = await prepare();
-    if (!(await fetch('/approval-probe-rotate', {method:'POST', cache:'no-store'})).ok) throw Error();
-    if (!await denied(stale) || await decide(token, retainedId, true) !== false) throw Error();
-    stage = 'fresh';
-    const fresh = await redeem(await prepare());
-    if (!fresh.ok || (await fresh.json()).requests.length !== 0) throw Error();
+    // Catalog tickets are bound to the current workspace approval epoch.
+    // Exercise preparation, native fetch and one-use replay before the
+    // approval rotation below intentionally invalidates that epoch.
     stage = 'catalog-ticket';
     const catalogTicket = await prepareCatalog();
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(catalogTicket)) throw Error();
@@ -90,6 +86,13 @@ window.startApprovalProbe = async () => {
     if (!Array.isArray(await catalog.json())) throw Error();
     stage = 'catalog-replay';
     if ((await redeemCatalog(catalogTicket)).status !== 403) throw Error();
+    stage = 'rotate';
+    const stale = await prepare();
+    if (!(await fetch('/approval-probe-rotate', {method:'POST', cache:'no-store'})).ok) throw Error();
+    if (!await denied(stale) || await decide(token, retainedId, true) !== false) throw Error();
+    stage = 'fresh';
+    const fresh = await redeem(await prepare());
+    if (!fresh.ok || (await fresh.json()).requests.length !== 0) throw Error();
     stage = 'reload-save';
     const retained = await prepare();
     if (!(await fetch('/approval-probe-save', {method:'POST', cache:'no-store',
