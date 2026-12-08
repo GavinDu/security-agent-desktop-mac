@@ -108,6 +108,17 @@ window.finishApprovalProbe = async ticket => {
 };
 "#;
 
+const CATALOG_CHILD: &str = r#"
+IFS= read -r line || exit 1
+printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}'
+IFS= read -r line || exit 2
+IFS= read -r line || exit 3
+printf '%s\\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read","inputSchema":{"type":"object","additionalProperties":false}}]}}'
+IFS= read -r line || exit 4
+printf '%s\\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"fixture"}]}}'
+IFS= read -r line
+"#;
+
 #[derive(Default)]
 struct FixtureStore(RefCell<HashMap<(String, String), String>>);
 
@@ -178,6 +189,27 @@ async fn activate_fixture(client: &WorkspaceClient, panel: bool) -> FixtureSessi
     let signal = client.activate(account).await.unwrap();
     let gate = signal.gate();
     let epoch = gate.current_epoch().unwrap();
+    // The native catalog route must exercise the real worker-owned connector
+    // catalog, not an empty workspace or a synthetic receipt. Keep the fixture
+    // server credential-free and deterministic.
+    client
+        .add_stdio(
+            signal.session(),
+            "local".into(),
+            "/bin/sh".into(),
+            vec!["-c".into(), CATALOG_CHILD.into()],
+            "/".into(),
+        )
+        .await
+        .unwrap();
+    client
+        .set_policy(
+            signal.session(),
+            "local__read".into(),
+            crate::settings::workspace_worker::McpPolicy::Ask,
+        )
+        .await
+        .unwrap();
     let mut events = gate.subscribe();
     let mut waiters = Vec::new();
     for preview in [
