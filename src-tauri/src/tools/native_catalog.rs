@@ -55,16 +55,21 @@ impl CatalogTickets {
             .with_workspace_document(|| {
                 let mut slot = self.slot.lock().map_err(|_| DENIED)?;
                 *slot = None;
-                let signal = client.current_signal().map_err(|error| {
-                    #[cfg(feature = "native-webkit-fixture")]
-                    eprintln!("catalog prepare diagnostic: current workspace signal failed: {error}");
-                    let _ = error;
-                    DENIED
-                })?.ok_or_else(|| {
-                    #[cfg(feature = "native-webkit-fixture")]
-                    eprintln!("catalog prepare diagnostic: no active workspace session");
-                    DENIED
-                })?;
+                let signal = client
+                    .current_signal()
+                    .map_err(|error| {
+                        #[cfg(feature = "native-webkit-fixture")]
+                        eprintln!(
+                            "catalog prepare diagnostic: current workspace signal failed: {error}"
+                        );
+                        let _ = error;
+                        DENIED
+                    })?
+                    .ok_or_else(|| {
+                        #[cfg(feature = "native-webkit-fixture")]
+                        eprintln!("catalog prepare diagnostic: no active workspace session");
+                        DENIED
+                    })?;
                 Ok(signal.session())
             })
             .map_err(|_| DENIED)?;
