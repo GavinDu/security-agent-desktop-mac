@@ -206,7 +206,7 @@ async fn activate_fixture(client: &WorkspaceClient, panel: bool) -> FixtureSessi
         .set_policy(
             signal.session(),
             "local__read".into(),
-            crate::settings::workspace_worker::McpPolicy::Ask,
+            super::mcp_catalog::McpPolicy::Ask,
         )
         .await
         .unwrap();
