@@ -55,19 +55,42 @@ impl CatalogTickets {
             .with_workspace_document(|| {
                 let mut slot = self.slot.lock().map_err(|_| DENIED)?;
                 *slot = None;
-                let signal = client.current_signal()?.ok_or(DENIED)?;
+                let signal = client.current_signal().map_err(|error| {
+                    #[cfg(feature = "native-webkit-fixture")]
+                    eprintln!("catalog prepare diagnostic: current workspace signal failed: {error}");
+                    let _ = error;
+                    DENIED
+                })?.ok_or_else(|| {
+                    #[cfg(feature = "native-webkit-fixture")]
+                    eprintln!("catalog prepare diagnostic: no active workspace session");
+                    DENIED
+                })?;
                 Ok(signal.session())
             })
             .map_err(|_| DENIED)?;
         // No synchronous document, slot, control or gate lock across await.
         let receipt = tokio::time::timeout(PREPARE_TIMEOUT, client.catalog_receipt(session))
             .await
-            .map_err(|_| DENIED)?
-            .map_err(|_| DENIED)?;
+            .map_err(|_| {
+                #[cfg(feature = "native-webkit-fixture")]
+                eprintln!("catalog prepare diagnostic: catalog receipt timed out");
+                DENIED
+            })?
+            .map_err(|error| {
+                #[cfg(feature = "native-webkit-fixture")]
+                eprintln!("catalog prepare diagnostic: catalog receipt failed: {error}");
+                let _ = error;
+                DENIED
+            })?;
         document
             .with_workspace_document(|| {
                 let mut slot = self.slot.lock().map_err(|_| DENIED)?;
-                receipt.ensure_current()?;
+                receipt.ensure_current().map_err(|error| {
+                    #[cfg(feature = "native-webkit-fixture")]
+                    eprintln!("catalog prepare diagnostic: receipt became stale before ticket publication: {error}");
+                    let _ = error;
+                    DENIED
+                })?;
                 let id = Uuid::new_v4();
                 *slot = Some(Ticket {
                     id,
