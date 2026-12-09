@@ -29,9 +29,14 @@ const DOCUMENT: &str =
     r#"<!doctype html><meta charset="utf-8"><script src="/approval-probe.js"></script>"#;
 const SCRIPT: &str = r#"
 const prepare = () => window.__TAURI_INTERNALS__.invoke('prepare_workspace_approvals');
+const prepareCatalog = () => window.__TAURI_INTERNALS__.invoke('prepare_workspace_catalog');
 const decide = (decisionToken, id, allow) =>
   window.__TAURI_INTERNALS__.invoke('respond_workspace_approval', {decisionToken, id, allow});
 const redeem = (ticket, suffix = '') => fetch('security-agent-file://localhost/approval' + suffix, {
+  method:'POST', credentials:'omit', cache:'no-store',
+  headers:{'Content-Type':'text/plain'}, body:ticket
+});
+const redeemCatalog = ticket => fetch('security-agent-file://localhost/catalog', {
   method:'POST', credentials:'omit', cache:'no-store',
   headers:{'Content-Type':'text/plain'}, body:ticket
 });
@@ -68,6 +73,19 @@ window.startApprovalProbe = async () => {
         await decide(token, reject, false) !== true) throw Error();
     stage = 'replay';
     if (!await denied(ticket)) throw Error();
+    // Catalog tickets are bound to the current workspace approval epoch.
+    // Exercise preparation, native fetch and one-use replay before the
+    // approval rotation below intentionally invalidates that epoch.
+    stage = 'catalog-ticket';
+    const catalogTicket = await prepareCatalog();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(catalogTicket)) throw Error();
+    stage = 'catalog-fetch';
+    const catalog = await redeemCatalog(catalogTicket);
+    if (!catalog.ok || catalog.headers.get('cache-control') !== 'no-store') throw Error();
+    stage = 'catalog-body';
+    if (!Array.isArray(await catalog.json())) throw Error();
+    stage = 'catalog-replay';
+    if ((await redeemCatalog(catalogTicket)).status !== 403) throw Error();
     stage = 'rotate';
     const stale = await prepare();
     if (!(await fetch('/approval-probe-rotate', {method:'POST', cache:'no-store'})).ok) throw Error();
@@ -91,6 +109,17 @@ window.finishApprovalProbe = async ticket => {
     location.replace('tauri://localhost/approval-pass');
   } catch (_) { fail(stage); }
 };
+"#;
+
+const CATALOG_CHILD: &str = r#"
+IFS= read -r line || exit 1
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}'
+IFS= read -r line || exit 2
+IFS= read -r line || exit 3
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read","inputSchema":{"type":"object","additionalProperties":false}}]}}'
+IFS= read -r line || exit 4
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"fixture"}]}}'
+IFS= read -r line
 "#;
 
 #[derive(Default)]
@@ -163,6 +192,27 @@ async fn activate_fixture(client: &WorkspaceClient, panel: bool) -> FixtureSessi
     let signal = client.activate(account).await.unwrap();
     let gate = signal.gate();
     let epoch = gate.current_epoch().unwrap();
+    // The native catalog route must exercise the real worker-owned connector
+    // catalog, not an empty workspace or a synthetic receipt. Keep the fixture
+    // server credential-free and deterministic.
+    client
+        .add_stdio(
+            signal.session(),
+            "local".into(),
+            "/bin/sh".into(),
+            vec!["-c".into(), CATALOG_CHILD.into()],
+            "/".into(),
+        )
+        .await
+        .unwrap();
+    client
+        .set_policy(
+            signal.session(),
+            "local__read".into(),
+            super::mcp_catalog::McpPolicy::Ask,
+        )
+        .await
+        .unwrap();
     let mut events = gate.subscribe();
     let mut waiters = Vec::new();
     for preview in [
@@ -244,9 +294,11 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
         .manage(state)
         .manage(WorkspaceHost::new(worker))
         .manage(native_approval::ApprovalTickets::default())
+        .manage(super::native_catalog::CatalogTickets::new(&host))
         .manage(Arc::clone(&host))
         .invoke_handler(tauri::generate_handler![
             super::commands::prepare_workspace_approvals,
+            super::commands::prepare_workspace_catalog,
             super::commands::respond_workspace_approval
         ])
         .register_asynchronous_uri_scheme_protocol("tauri", move |ctx, request, responder| {
@@ -399,6 +451,12 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                         .current_epoch()
                         .is_ok_and(|epoch| epoch != active.epoch)
                 });
+                if request.uri().path() == "/catalog" {
+                    super::native_catalog::redeem(ctx, request, |response| {
+                        responder.respond(response);
+                    });
+                    return;
+                }
                 native_approval::redeem(ctx, request, |response| {
                     let status = response.status();
                     if trusted_document && status == StatusCode::OK {
@@ -458,7 +516,7 @@ pub fn run(context: tauri::Context<Wry>, root: &Path) -> i32 {
                     }
                     _ => {
                         if url.path().starts_with("/approval-fail-") {
-                            eprintln!("approval probe: fixed JS stage failed");
+                            eprintln!("approval probe: fixed JS stage failed at {}", url.path());
                             handle.exit(1);
                         }
                         false

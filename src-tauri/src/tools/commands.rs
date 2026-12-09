@@ -131,6 +131,22 @@ pub fn prepare_workspace_approvals(window: WebviewWindow) -> Result<String, Stri
     }
 }
 
+// Only an opaque ticket crosses ordinary IPC; catalog JSON is delivered by
+// the strict document-scoped custom-scheme responder.
+#[tauri::command]
+pub async fn prepare_workspace_catalog(window: WebviewWindow) -> Result<String, String> {
+    navigation::ensure_privileged_webview(&window)?;
+    #[cfg(target_os = "macos")]
+    {
+        super::native_catalog::prepare(&window).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Err("Workspace catalog unavailable".into())
+    }
+}
+
 // A decision can only consume an ID from the original published snapshot.
 #[tauri::command]
 pub fn respond_workspace_approval(

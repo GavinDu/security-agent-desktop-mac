@@ -50,7 +50,11 @@ test('dormant workspace worker belongs only to trusted native lifecycle (#322)',
   // preview or execution command may be registered.
   assert.match(invokes, /tools::commands::prepare_workspace_approvals,/);
   assert.match(invokes, /tools::commands::respond_workspace_approval,/);
-  assert.doesNotMatch(invokes.replace('tools::commands::prepare_workspace_approvals,', '').replace('tools::commands::respond_workspace_approval,', ''), /workspace|enroll|activate/i);
+  assert.match(invokes, /tools::commands::prepare_workspace_catalog,/);
+  assert.doesNotMatch(invokes
+    .replace('tools::commands::prepare_workspace_approvals,', '')
+    .replace('tools::commands::respond_workspace_approval,', '')
+    .replace('tools::commands::prepare_workspace_catalog,', ''), /workspace|enroll|activate/i);
   const commands = await readFile('src-tauri/src/tools/commands.rs', 'utf8');
   const prepare = commands.slice(commands.indexOf('pub fn prepare_workspace_approvals('), commands.indexOf('// Never return file bytes'));
   assert.match(prepare, /Result<String, String>/);

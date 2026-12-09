@@ -1,6 +1,7 @@
 //! Trusted-only, document-scoped catalog delivery broker. No public route.
 use super::native_host::NativeFileHost;
 use crate::settings::workspace_worker::{WorkspaceCatalogReceipt, WorkspaceClient};
+use axum::http::{Request, Response};
 use std::{
     io::{self, Write},
     sync::{Arc, Mutex, Weak},
@@ -54,19 +55,47 @@ impl CatalogTickets {
             .with_workspace_document(|| {
                 let mut slot = self.slot.lock().map_err(|_| DENIED)?;
                 *slot = None;
-                let signal = client.current_signal()?.ok_or(DENIED)?;
+                let signal = client
+                    .current_signal()
+                    .map_err(|error| {
+                        #[cfg(feature = "native-webkit-fixture")]
+                        eprintln!(
+                            "catalog prepare diagnostic: current workspace signal failed: {error}"
+                        );
+                        let _ = error;
+                        DENIED
+                    })?
+                    .ok_or_else(|| {
+                        #[cfg(feature = "native-webkit-fixture")]
+                        eprintln!("catalog prepare diagnostic: no active workspace session");
+                        DENIED
+                    })?;
                 Ok(signal.session())
             })
             .map_err(|_| DENIED)?;
         // No synchronous document, slot, control or gate lock across await.
         let receipt = tokio::time::timeout(PREPARE_TIMEOUT, client.catalog_receipt(session))
             .await
-            .map_err(|_| DENIED)?
-            .map_err(|_| DENIED)?;
+            .map_err(|_| {
+                #[cfg(feature = "native-webkit-fixture")]
+                eprintln!("catalog prepare diagnostic: catalog receipt timed out");
+                DENIED
+            })?
+            .map_err(|error| {
+                #[cfg(feature = "native-webkit-fixture")]
+                eprintln!("catalog prepare diagnostic: catalog receipt failed: {error}");
+                let _ = error;
+                DENIED
+            })?;
         document
             .with_workspace_document(|| {
                 let mut slot = self.slot.lock().map_err(|_| DENIED)?;
-                receipt.ensure_current()?;
+                receipt.ensure_current().map_err(|error| {
+                    #[cfg(feature = "native-webkit-fixture")]
+                    eprintln!("catalog prepare diagnostic: receipt became stale before ticket publication: {error}");
+                    let _ = error;
+                    DENIED
+                })?;
                 let id = Uuid::new_v4();
                 *slot = Some(Ticket {
                     id,
@@ -110,6 +139,23 @@ impl CatalogTickets {
             .map_err(|_| DENIED.into())
     }
 
+    pub(crate) fn dispatch(
+        &self,
+        document: &Arc<NativeFileHost>,
+        label: &str,
+        trusted: bool,
+        request: &Request<Vec<u8>>,
+        respond: impl FnOnce(Response<Vec<u8>>),
+    ) {
+        super::native_route::dispatch_catalog(
+            label,
+            trusted,
+            request,
+            |id, handoff| self.redeem(document, id, |bytes| handoff(bytes)),
+            respond,
+        );
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture_slot_locked(&self) -> bool {
         self.slot.try_lock().is_err()
@@ -148,6 +194,82 @@ impl Write for BoundedBytes {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn prepare(window: &tauri::WebviewWindow) -> Result<String, String> {
+    use crate::settings::workspace_worker::WorkspaceHost;
+    use std::sync::Arc;
+    use tauri::Manager;
+
+    if crate::navigation::ensure_privileged_webview(window).is_err() {
+        #[cfg(feature = "native-webkit-fixture")]
+        eprintln!("catalog prepare diagnostic: trusted WebView validation failed");
+        return Err(DENIED.into());
+    }
+    let app = window.app_handle();
+    let Some(document) = app.try_state::<Arc<NativeFileHost>>() else {
+        #[cfg(feature = "native-webkit-fixture")]
+        eprintln!("catalog prepare diagnostic: NativeFileHost state missing");
+        return Err(DENIED.into());
+    };
+    let Some(host) = app.try_state::<WorkspaceHost>() else {
+        #[cfg(feature = "native-webkit-fixture")]
+        eprintln!("catalog prepare diagnostic: WorkspaceHost state missing");
+        return Err(DENIED.into());
+    };
+    let Some(tickets) = app.try_state::<CatalogTickets>() else {
+        #[cfg(feature = "native-webkit-fixture")]
+        eprintln!("catalog prepare diagnostic: CatalogTickets state missing");
+        return Err(DENIED.into());
+    };
+    let client = host.client().map_err(|error| {
+        #[cfg(feature = "native-webkit-fixture")]
+        eprintln!("catalog prepare diagnostic: WorkspaceHost client failed: {error}");
+        let _ = error;
+        DENIED
+    })?;
+    tickets
+        .prepare(&document, &client)
+        .await
+        .map(|id| id.to_string())
+        .map_err(|error| {
+            #[cfg(feature = "native-webkit-fixture")]
+            eprintln!("catalog prepare diagnostic: ticket preparation failed: {error}");
+            let _ = error;
+            DENIED.into()
+        })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn redeem(
+    ctx: tauri::UriSchemeContext<'_, tauri::Wry>,
+    request: Request<Vec<u8>>,
+    respond: impl FnOnce(Response<Vec<u8>>),
+) {
+    use std::sync::Arc;
+    use tauri::Manager;
+    const DENIED: &str = "Workspace catalog unavailable";
+    let label = ctx.webview_label();
+    let app = ctx.app_handle();
+    let trusted = label == "main"
+        && app
+            .get_webview_window("main")
+            .is_some_and(|window| crate::navigation::ensure_privileged_webview(&window).is_ok());
+    if let (Some(document), Some(tickets)) = (
+        app.try_state::<Arc<NativeFileHost>>(),
+        app.try_state::<CatalogTickets>(),
+    ) {
+        tickets.dispatch(&document, label, trusted, &request, respond);
+    } else {
+        super::native_route::dispatch_catalog(
+            label,
+            false,
+            &request,
+            |_, _| Err(DENIED.into()),
+            respond,
+        );
     }
 }
 

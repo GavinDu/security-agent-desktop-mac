@@ -7,7 +7,10 @@ use uuid::Uuid;
 const TRUSTED_ORIGIN: &str = "tauri://localhost";
 #[cfg(test)]
 const REDEEM_URI: &str = "security-agent-file://localhost/redeem";
+#[cfg(test)]
+const CATALOG_URI: &str = "security-agent-file://localhost/catalog";
 const DENIED: &[u8] = br#"{"error":"File read authorization changed"}"#;
+const CATALOG_DENIED: &[u8] = br#"{"error":"Workspace catalog unavailable"}"#;
 
 /// The caller supplies the host-observed WebView identity and trusted
 /// document check, never a label or URL claimed in a request body.
@@ -145,6 +148,38 @@ fn dispatch_for_path(
     }
 }
 
+/// Strict one-use workspace catalog route. The ticket remains in the POST body,
+/// and the final responder is called synchronously inside the broker fence.
+pub(crate) fn dispatch_catalog(
+    webview_label: &str,
+    trusted_document: bool,
+    request: &Request<Vec<u8>>,
+    redeem: impl FnOnce(Uuid, &mut dyn FnMut(Vec<u8>)) -> Result<(), String>,
+    respond: impl FnOnce(Response<Vec<u8>>),
+) {
+    let Some(ticket) = request_ticket("/catalog", webview_label, trusted_document, request) else {
+        respond(response(
+            StatusCode::FORBIDDEN,
+            CATALOG_DENIED.to_vec(),
+            false,
+        ));
+        return;
+    };
+    let mut responder = Some(respond);
+    let _result = redeem(ticket, &mut |bytes| {
+        if let Some(respond) = responder.take() {
+            respond(response(StatusCode::OK, bytes, true));
+        }
+    });
+    if let Some(respond) = responder {
+        respond(response(
+            StatusCode::FORBIDDEN,
+            CATALOG_DENIED.to_vec(),
+            true,
+        ));
+    }
+}
+
 /// Connect the strict route to the actual registry-backed ticket store.
 /// The host supplies its own owner UUID; it is not parsed from the request.
 pub(crate) fn dispatch_ticket(
@@ -257,6 +292,125 @@ mod tests {
             *request.body_mut() = body;
             denied_before_redeem("main", true, request);
         }
+    }
+
+    #[test]
+    fn strict_catalog_route_rejects_untrusted_requests_before_ticket_redemption() {
+        let id = Uuid::new_v4();
+        let valid = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri(CATALOG_URI)
+                .header(header::ORIGIN, TRUSTED_ORIGIN)
+                .header(header::CONTENT_TYPE, "text/plain;charset=UTF-8")
+                .body(id.to_string().into_bytes())
+                .unwrap()
+        };
+        let denied = |label: &str, trusted: bool, request: Request<Vec<u8>>| {
+            dispatch_catalog(
+                label,
+                trusted,
+                &request,
+                |_, _| panic!("untrusted catalog request must not redeem"),
+                |reply| {
+                    assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+                    assert_eq!(reply.body(), CATALOG_DENIED);
+                    assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+                    assert!(!reply
+                        .headers()
+                        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+                },
+            );
+        };
+        denied("other", true, valid());
+        denied("main", false, valid());
+        for uri in [
+            "security-agent-file://evil/catalog",
+            "security-agent-file://localhost:80/catalog",
+            "security-agent-file://localhost/catalog?ticket=x",
+            "security-agent-file://localhost/redeem",
+            "https://localhost/catalog",
+        ] {
+            let mut request = valid();
+            *request.uri_mut() = uri.parse().unwrap();
+            denied("main", true, request);
+        }
+        for origin in ["null", "https://example.com", "tauri://localhost.evil"] {
+            let mut request = valid();
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, origin.parse().unwrap());
+            denied("main", true, request);
+        }
+        let mut request = valid();
+        request
+            .headers_mut()
+            .append(header::ORIGIN, TRUSTED_ORIGIN.parse().unwrap());
+        denied("main", true, request);
+        for credential in [header::AUTHORIZATION, header::COOKIE] {
+            let mut request = valid();
+            request
+                .headers_mut()
+                .insert(credential, "secret".parse().unwrap());
+            denied("main", true, request);
+        }
+        let mut request = valid();
+        request.headers_mut().remove(header::CONTENT_TYPE);
+        denied("main", true, request);
+        let mut request = valid();
+        request
+            .headers_mut()
+            .append(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        denied("main", true, request);
+        for method in [Method::GET, Method::OPTIONS, Method::PUT] {
+            let mut request = valid();
+            *request.method_mut() = method;
+            denied("main", true, request);
+        }
+        for body in [vec![], vec![b'x'; 37], vec![0xff; 36], vec![b'x'; 36]] {
+            let mut request = valid();
+            *request.body_mut() = body;
+            denied("main", true, request);
+        }
+    }
+
+    #[test]
+    fn catalog_response_is_synchronously_handed_off_once_without_cache() {
+        let id = Uuid::new_v4();
+        let inside = std::cell::Cell::new(false);
+        let delivered = std::cell::Cell::new(false);
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(CATALOG_URI)
+            .header(header::ORIGIN, TRUSTED_ORIGIN)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(id.to_string().into_bytes())
+            .unwrap();
+        dispatch_catalog(
+            "main",
+            true,
+            &request,
+            |ticket, handoff| {
+                assert_eq!(ticket, id);
+                inside.set(true);
+                handoff(b"[{\"function\":{\"name\":\"local__read\"}}]".to_vec());
+                assert!(delivered.get());
+                inside.set(false);
+                Ok(())
+            },
+            |reply| {
+                assert!(inside.get());
+                assert!(!delivered.replace(true));
+                assert_eq!(reply.status(), StatusCode::OK);
+                assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+                assert_eq!(
+                    reply.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                    TRUSTED_ORIGIN
+                );
+                assert_eq!(reply.body(), b"[{\"function\":{\"name\":\"local__read\"}}]");
+            },
+        );
+        assert!(delivered.get());
     }
 
     #[test]

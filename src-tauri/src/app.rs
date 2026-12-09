@@ -89,6 +89,8 @@ pub fn run() {
                 tools::native_approval::redeem(ctx, request, |response| {
                     responder.respond(response)
                 });
+            } else if request.uri().path() == "/catalog" {
+                tools::native_catalog::redeem(ctx, request, |response| responder.respond(response));
             } else {
                 tools::native_transport::redeem(ctx, request, |response| {
                     responder.respond(response)
@@ -103,6 +105,7 @@ pub fn run() {
             tools::commands::invoke_tool,
             tools::commands::prepare_native_file,
             tools::commands::prepare_workspace_approvals,
+            tools::commands::prepare_workspace_catalog,
             tools::commands::respond_workspace_approval,
             tools::commands::get_agent_status,
             agent::local_model::chat_text,
@@ -193,6 +196,7 @@ pub fn run() {
                 // No account activation, migration, or public workspace command.
                 app.manage(WorkspaceHost::new(worker));
                 app.manage(tools::native_approval::ApprovalTickets::default());
+                app.manage(tools::native_catalog::CatalogTickets::new(&native_host));
             }
 
             // Tauri's default auto-created window lacks a navigation hook.

@@ -33,9 +33,8 @@ pub(crate) mod native_transport;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod native_approval;
 
-// Trusted catalog ticket broker only; no native route or IPC registration.
+// Trusted catalog ticket broker and strict native route; no LAN/HTTP route.
 #[cfg(any(test, target_os = "macos"))]
-#[allow(dead_code)]
 pub(crate) mod native_catalog;
 
 // Staged wire boundary; no subprocess or live tool dispatch.
