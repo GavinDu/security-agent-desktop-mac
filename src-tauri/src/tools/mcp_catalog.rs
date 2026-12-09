@@ -710,6 +710,86 @@ mod tests {
     }
 
     #[test]
+    fn planning_catalog_visibility_matches_exact_call_policy() {
+        let authority = McpAuthority::default();
+        authority
+            .replace("fixture", vec![tool("read"), tool("write")])
+            .unwrap();
+
+        // Discovery is default-deny: an unconfigured tool is not model-visible
+        // and the same authority refuses to prepare its invocation.
+        assert!(authority
+            .planning_catalog("fixture")
+            .unwrap()
+            .openai_functions()
+            .is_empty());
+        assert_eq!(
+            authority.prepare("fixture__read", json!({"query":"x"})).err(),
+            Some(AdmissionError::Denied)
+        );
+
+        authority
+            .set_policy("fixture__read", McpPolicy::Ask)
+            .unwrap();
+        authority
+            .set_policy("fixture__write", McpPolicy::Auto)
+            .unwrap();
+        let enabled = authority
+            .planning_catalog("fixture")
+            .unwrap()
+            .openai_functions();
+        let names: Vec<_> = enabled
+            .iter()
+            .map(|item| item["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["fixture__read", "fixture__write"]);
+        assert_eq!(
+            authority.prepare("fixture__read", json!({"query":"x"})).unwrap().policy(),
+            McpPolicy::Ask
+        );
+        assert_eq!(
+            authority.prepare("fixture__write", json!({"query":"x"})).unwrap().policy(),
+            McpPolicy::Auto
+        );
+
+        // Disabling is reflected in both discovery and admission immediately.
+        authority
+            .set_policy("fixture__read", McpPolicy::Disable)
+            .unwrap();
+        let disabled = authority
+            .planning_catalog("fixture")
+            .unwrap()
+            .openai_functions();
+        let names: Vec<_> = disabled
+            .iter()
+            .map(|item| item["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["fixture__write"]);
+        assert_eq!(
+            authority.prepare("fixture__read", json!({"query":"x"})).err(),
+            Some(AdmissionError::Denied)
+        );
+        assert!(authority
+            .prepare("fixture__write", json!({"query":"x"}))
+            .is_ok());
+
+        // Re-enabling creates a new policy revision and republishes the exact
+        // namespaced function; it does not reuse a stale prepared call.
+        authority
+            .set_policy("fixture__read", McpPolicy::Ask)
+            .unwrap();
+        let reenabled = authority
+            .planning_catalog("fixture")
+            .unwrap()
+            .openai_functions();
+        let names: Vec<_> = reenabled
+            .iter()
+            .map(|item| item["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["fixture__read", "fixture__write"]);
+    }
+
+    #[test]
     fn poisoned_authority_never_admits_or_rechecks() {
         let authority = McpAuthority::default();
         authority.replace("fixture", vec![tool("search")]).unwrap();
