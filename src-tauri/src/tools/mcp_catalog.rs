@@ -724,7 +724,9 @@ mod tests {
             .openai_functions()
             .is_empty());
         assert_eq!(
-            authority.prepare("fixture__read", json!({"query":"x"})).err(),
+            authority
+                .prepare("fixture__read", json!({"query":"x"}))
+                .err(),
             Some(AdmissionError::Denied)
         );
 
@@ -744,11 +746,17 @@ mod tests {
             .collect();
         assert_eq!(names, ["fixture__read", "fixture__write"]);
         assert_eq!(
-            authority.prepare("fixture__read", json!({"query":"x"})).unwrap().policy(),
+            authority
+                .prepare("fixture__read", json!({"query":"x"}))
+                .unwrap()
+                .policy(),
             McpPolicy::Ask
         );
         assert_eq!(
-            authority.prepare("fixture__write", json!({"query":"x"})).unwrap().policy(),
+            authority
+                .prepare("fixture__write", json!({"query":"x"}))
+                .unwrap()
+                .policy(),
             McpPolicy::Auto
         );
 
