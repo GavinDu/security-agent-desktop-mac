@@ -774,7 +774,9 @@ mod tests {
             .collect();
         assert_eq!(names, ["fixture__write"]);
         assert_eq!(
-            authority.prepare("fixture__read", json!({"query":"x"})).err(),
+            authority
+                .prepare("fixture__read", json!({"query":"x"}))
+                .err(),
             Some(AdmissionError::Denied)
         );
         assert!(authority
