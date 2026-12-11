@@ -538,15 +538,16 @@ async fn list_tools(
     ConnectInfo(source): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AgentState>>,
 ) -> Response {
-    let mut tools = state.registry.list();
-    let Ok(mcp_tools) = state.mcp_functions() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error":"MCP catalog unavailable"})),
-        )
-            .into_response();
+    let mut tools = match state.tool_catalog() {
+        Ok(tools) => tools,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error":"MCP catalog unavailable"})),
+            )
+                .into_response();
+        }
     };
-    tools.extend(mcp_tools);
     tools.retain(|tool| {
         let name = tool["function"]["name"].as_str().unwrap_or_default();
         !tunnel_shell_forbidden(source, name) && !tunnel_file_read_forbidden(source, name)
