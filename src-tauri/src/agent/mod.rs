@@ -649,10 +649,14 @@ mod tests {
         assert_eq!(stopped["error"], "Local agent listener stopped");
     }
 
-    #[test]
-    fn native_and_http_discovery_share_one_policy_filtered_agent_catalog() {
+    #[tokio::test]
+    async fn native_snapshot_and_real_http_route_share_one_live_mcp_authority() {
         use crate::tools::mcp_catalog::{McpDescriptor, McpPolicy};
-        use serde_json::json;
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use http_body_util::BodyExt;
+        use serde_json::{json, Value};
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
 
         let state = AgentState::new(
             "catalog-fixture".into(),
@@ -661,6 +665,7 @@ mod tests {
         )
         .unwrap();
         let authority = Arc::clone(&state.mcp_authority);
+        assert!(Arc::ptr_eq(&authority, &state.mcp_authority));
         authority
             .replace(
                 "fixture",
@@ -677,38 +682,79 @@ mod tests {
             )
             .unwrap();
 
-        // The exact AgentState-owned authority starts default-deny on both
-        // discovery surfaces; no second router-local authority is constructed.
-        let native_default = state.tool_catalog().unwrap();
-        let http_default = state.tool_catalog().unwrap();
-        assert_eq!(native_default, http_default);
-        assert!(!native_default
-            .iter()
-            .any(|tool| { tool["function"]["name"] == "fixture__read" }));
+        let app = server::router(Arc::clone(&state));
+        let request = || {
+            let mut request = Request::builder()
+                .uri("/tools")
+                .header("Authorization", "Bearer catalog-fixture")
+                .body(Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(ConnectInfo(
+                "127.0.0.1:43210".parse::<SocketAddr>().unwrap(),
+            ));
+            request
+        };
+        let http_names = |payload: &Value| {
+            payload["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .filter(|name| name.starts_with("fixture__"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let native_names = |tools: &[Value]| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .filter(|name| name.starts_with("fixture__"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
 
+        // This is the exact snapshot consumed by the trusted Tauri
+        // list_tools command (commands.rs delegates to AgentState::tool_catalog).
+        // The HTTP side invokes the actual Axum router and /tools handler.
+        let native_default = state.tool_catalog().unwrap();
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert!(native_names(&native_default).is_empty());
+        assert_eq!(http_names(&payload), native_names(&native_default));
+
+        // One mutation to the one AgentState-owned authority is visible on
+        // both surfaces without rebuilding either the Tauri state or router.
         authority
             .set_policy("fixture__read", McpPolicy::Ask)
             .unwrap();
+        let plan = authority
+            .prepare("fixture__read", json!({"path":"/tmp/fixture"}))
+            .unwrap();
         let native_enabled = state.tool_catalog().unwrap();
-        let http_enabled = state.tool_catalog().unwrap();
-        assert_eq!(native_enabled, http_enabled);
-        assert!(native_enabled
-            .iter()
-            .any(|tool| { tool["function"]["name"] == "fixture__read" }));
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(native_names(&native_enabled), ["fixture__read"]);
+        assert_eq!(http_names(&payload), native_names(&native_enabled));
 
-        // A single policy mutation immediately changes both native and HTTP
-        // discovery, while call admission remains default-deny for Disable.
+        // Disable is immediately removed from both discovery surfaces and
+        // invalidates the previously prepared call before admission.
         authority
             .set_policy("fixture__read", McpPolicy::Disable)
             .unwrap();
         let native_disabled = state.tool_catalog().unwrap();
-        let http_disabled = state.tool_catalog().unwrap();
-        assert_eq!(native_disabled, http_disabled);
-        assert!(!native_disabled
-            .iter()
-            .any(|tool| { tool["function"]["name"] == "fixture__read" }));
+        let response = app.oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert!(native_names(&native_disabled).is_empty());
+        assert_eq!(http_names(&payload), native_names(&native_disabled));
+        assert!(authority.recheck(&plan).is_err());
         assert!(authority
-            .prepare("fixture__read", json!({"path":"/tmp/x"}))
+            .prepare("fixture__read", json!({"path":"/tmp/fixture"}))
             .is_err());
     }
 }
