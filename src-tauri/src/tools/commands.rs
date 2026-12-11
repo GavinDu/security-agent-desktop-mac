@@ -98,11 +98,16 @@ pub async fn list_tools(
 ) -> Result<Vec<Value>, String> {
     navigation::ensure_privileged_webview(&window)?;
     state.ensure_running()?;
+    let mcp_tools = state.mcp_functions()?;
     #[cfg(target_os = "macos")]
     if super::native_transport::available(&window) {
-        return Ok(state.registry.list());
+        let mut tools = state.registry.list();
+        tools.extend(mcp_tools);
+        return Ok(tools);
     }
-    Ok(native_tool_catalog(&state.registry))
+    let mut tools = native_tool_catalog(&state.registry);
+    tools.extend(mcp_tools);
+    Ok(tools)
 }
 
 #[tauri::command]
