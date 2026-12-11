@@ -682,9 +682,9 @@ mod tests {
         let native_default = state.tool_catalog().unwrap();
         let http_default = state.tool_catalog().unwrap();
         assert_eq!(native_default, http_default);
-        assert!(!native_default.iter().any(|tool| {
-            tool["function"]["name"] == "fixture__read"
-        }));
+        assert!(!native_default
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "fixture__read" }));
 
         authority
             .set_policy("fixture__read", McpPolicy::Ask)
@@ -692,9 +692,9 @@ mod tests {
         let native_enabled = state.tool_catalog().unwrap();
         let http_enabled = state.tool_catalog().unwrap();
         assert_eq!(native_enabled, http_enabled);
-        assert!(native_enabled.iter().any(|tool| {
-            tool["function"]["name"] == "fixture__read"
-        }));
+        assert!(native_enabled
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "fixture__read" }));
 
         // A single policy mutation immediately changes both native and HTTP
         // discovery, while call admission remains default-deny for Disable.
@@ -704,12 +704,11 @@ mod tests {
         let native_disabled = state.tool_catalog().unwrap();
         let http_disabled = state.tool_catalog().unwrap();
         assert_eq!(native_disabled, http_disabled);
-        assert!(!native_disabled.iter().any(|tool| {
-            tool["function"]["name"] == "fixture__read"
-        }));
+        assert!(!native_disabled
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "fixture__read" }));
         assert!(authority
             .prepare("fixture__read", json!({"path":"/tmp/x"}))
             .is_err());
     }
-
 }
