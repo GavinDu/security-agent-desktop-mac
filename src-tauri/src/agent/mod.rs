@@ -17,7 +17,7 @@ pub(crate) mod integrated_mcp;
 
 use crate::{
     settings::AgentSettings,
-    tools::{approvals::ApprovalGate, registry::ToolRegistry},
+    tools::{approvals::ApprovalGate, mcp_catalog::McpAuthority, registry::ToolRegistry},
 };
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -80,6 +80,8 @@ pub struct AgentState {
     pub online: AtomicBool,
     pub bind: SocketAddr,
     pub registry: Arc<ToolRegistry>,
+    /// One worker-owned MCP policy/catalog authority shared by native and HTTP discovery.
+    pub(crate) mcp_authority: Arc<McpAuthority>,
     pub(crate) local_model: Option<local_model::LocalModelProvider>,
     pub gate: Arc<ApprovalGate>,
     pub dispatch_permits: Arc<Semaphore>,
@@ -215,6 +217,7 @@ impl AgentState {
             online: AtomicBool::new(false),
             bind,
             registry,
+            mcp_authority: Arc::new(McpAuthority::default()),
             local_model,
             gate,
             dispatch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_REQUESTS)),
@@ -232,6 +235,15 @@ impl AgentState {
             listener_shutdown: watch::channel(false).0,
             listener_lifecycle: watch::channel(ListenerLifecycle::Unclaimed).0,
         }))
+    }
+
+    /// One immutable, policy-filtered MCP discovery snapshot for every surface.
+    /// Both the trusted Tauri command and Axum handler call this method on the
+    /// same AgentState; no router-local or WebView-local registry is created.
+    pub(crate) fn mcp_functions(&self) -> Result<Vec<serde_json::Value>, String> {
+        self.mcp_authority
+            .planning_functions()
+            .map_err(|_| "MCP catalog unavailable".to_owned())
     }
 
     /// Terminal only: this AgentState incarnation never reopens. The
