@@ -737,7 +737,10 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let payload: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(native_names(&native_enabled), vec!["fixture__read".to_owned()]);
+        assert_eq!(
+            native_names(&native_enabled),
+            vec!["fixture__read".to_owned()]
+        );
         assert_eq!(http_names(&payload), native_names(&native_enabled));
 
         // Disable is immediately removed from both discovery surfaces and
