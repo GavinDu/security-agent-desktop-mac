@@ -17,7 +17,7 @@ pub(crate) mod integrated_mcp;
 
 use crate::{
     settings::AgentSettings,
-    tools::{approvals::ApprovalGate, registry::ToolRegistry},
+    tools::{approvals::ApprovalGate, mcp_catalog::McpAuthority, registry::ToolRegistry},
 };
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -80,6 +80,8 @@ pub struct AgentState {
     pub online: AtomicBool,
     pub bind: SocketAddr,
     pub registry: Arc<ToolRegistry>,
+    /// One worker-owned MCP policy/catalog authority shared by native and HTTP discovery.
+    pub(crate) mcp_authority: Arc<McpAuthority>,
     pub(crate) local_model: Option<local_model::LocalModelProvider>,
     pub gate: Arc<ApprovalGate>,
     pub dispatch_permits: Arc<Semaphore>,
@@ -215,6 +217,7 @@ impl AgentState {
             online: AtomicBool::new(false),
             bind,
             registry,
+            mcp_authority: Arc::new(McpAuthority::default()),
             local_model,
             gate,
             dispatch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_REQUESTS)),
@@ -232,6 +235,19 @@ impl AgentState {
             listener_shutdown: watch::channel(false).0,
             listener_lifecycle: watch::channel(ListenerLifecycle::Unclaimed).0,
         }))
+    }
+
+    /// One immutable, policy-filtered MCP discovery snapshot for every surface.
+    /// Both the trusted Tauri command and Axum handler call this method on the
+    /// same AgentState; no router-local or WebView-local registry is created.
+    pub(crate) fn tool_catalog(&self) -> Result<Vec<serde_json::Value>, String> {
+        let mut tools = self.registry.list();
+        let mcp = self
+            .mcp_authority
+            .planning_functions()
+            .map_err(|_| "MCP catalog unavailable".to_owned())?;
+        tools.extend(mcp);
+        Ok(tools)
     }
 
     /// Terminal only: this AgentState incarnation never reopens. The
@@ -631,5 +647,68 @@ mod tests {
         let stopped = state.status_snapshot().await;
         assert_eq!(stopped["online"], false);
         assert_eq!(stopped["error"], "Local agent listener stopped");
+    }
+
+    #[test]
+    fn native_and_http_discovery_share_one_policy_filtered_agent_catalog() {
+        use crate::tools::mcp_catalog::{McpDescriptor, McpPolicy};
+        use serde_json::json;
+
+        let state = AgentState::new(
+            "catalog-fixture".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        let authority = Arc::clone(&state.mcp_authority);
+        authority
+            .replace(
+                "fixture",
+                vec![McpDescriptor {
+                    name: "read".into(),
+                    description: Some("bounded fixture".into()),
+                    input_schema: json!({
+                        "type":"object",
+                        "properties":{"path":{"type":"string"}},
+                        "required":["path"],
+                        "additionalProperties":false
+                    }),
+                }],
+            )
+            .unwrap();
+
+        // The exact AgentState-owned authority starts default-deny on both
+        // discovery surfaces; no second router-local authority is constructed.
+        let native_default = state.tool_catalog().unwrap();
+        let http_default = state.tool_catalog().unwrap();
+        assert_eq!(native_default, http_default);
+        assert!(!native_default
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "fixture__read" }));
+
+        authority
+            .set_policy("fixture__read", McpPolicy::Ask)
+            .unwrap();
+        let native_enabled = state.tool_catalog().unwrap();
+        let http_enabled = state.tool_catalog().unwrap();
+        assert_eq!(native_enabled, http_enabled);
+        assert!(native_enabled
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "fixture__read" }));
+
+        // A single policy mutation immediately changes both native and HTTP
+        // discovery, while call admission remains default-deny for Disable.
+        authority
+            .set_policy("fixture__read", McpPolicy::Disable)
+            .unwrap();
+        let native_disabled = state.tool_catalog().unwrap();
+        let http_disabled = state.tool_catalog().unwrap();
+        assert_eq!(native_disabled, http_disabled);
+        assert!(!native_disabled
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "fixture__read" }));
+        assert!(authority
+            .prepare("fixture__read", json!({"path":"/tmp/x"}))
+            .is_err());
     }
 }

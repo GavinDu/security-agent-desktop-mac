@@ -287,6 +287,38 @@ impl McpAuthority {
         Ok(catalog)
     }
 
+    /// Return one atomic, globally ordered snapshot across every connector.
+    /// Missing policy is default-deny; Ask and Auto are discoverable, Disable is not.
+    /// The lock is held only while cloning bounded metadata, never across I/O.
+    pub(crate) fn planning_functions(&self) -> Result<Vec<Value>, AdmissionError> {
+        let state = self.state.lock().map_err(|_| AdmissionError::Unavailable)?;
+        let mut functions = Vec::new();
+        for (connector, tools) in &state.catalog.connectors {
+            let authority = state
+                .connectors
+                .get(connector)
+                .ok_or(AdmissionError::Unavailable)?;
+            for tool in tools.values() {
+                let visible = authority
+                    .policies
+                    .get(&tool.function_name)
+                    .is_some_and(|(policy, _)| *policy != McpPolicy::Disable);
+                if !visible {
+                    continue;
+                }
+                let mut function = json!({
+                    "name": tool.function_name,
+                    "parameters": tool.input_schema
+                });
+                if let Some(description) = &tool.description {
+                    function["description"] = json!(description);
+                }
+                functions.push(json!({"type":"function","function":function}));
+            }
+        }
+        Ok(functions)
+    }
+
     pub(crate) fn replace(
         &self,
         connector: &str,

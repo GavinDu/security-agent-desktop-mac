@@ -537,13 +537,22 @@ fn delivery_error(error: String) -> Response {
 async fn list_tools(
     ConnectInfo(source): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AgentState>>,
-) -> Json<Value> {
-    let mut tools = state.registry.list();
+) -> Response {
+    let mut tools = match state.tool_catalog() {
+        Ok(tools) => tools,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error":"MCP catalog unavailable"})),
+            )
+                .into_response();
+        }
+    };
     tools.retain(|tool| {
         let name = tool["function"]["name"].as_str().unwrap_or_default();
         !tunnel_shell_forbidden(source, name) && !tunnel_file_read_forbidden(source, name)
     });
-    Json(json!({"tools":tools}))
+    Json(json!({"tools":tools})).into_response()
 }
 
 async fn invoke_tool(

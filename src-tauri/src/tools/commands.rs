@@ -76,7 +76,10 @@ fn native_tool_allowed(name: &str) -> bool {
 }
 
 fn native_tool_catalog(registry: &ToolRegistry) -> Vec<Value> {
-    let mut tools = registry.list();
+    native_tool_catalog_from_tools(registry.list())
+}
+
+fn native_tool_catalog_from_tools(mut tools: Vec<Value>) -> Vec<Value> {
     tools.retain(|tool| {
         let name = tool["function"]["name"].as_str().unwrap_or_default();
         native_tool_allowed(name)
@@ -98,11 +101,12 @@ pub async fn list_tools(
 ) -> Result<Vec<Value>, String> {
     navigation::ensure_privileged_webview(&window)?;
     state.ensure_running()?;
+    let tools = state.tool_catalog()?;
     #[cfg(target_os = "macos")]
     if super::native_transport::available(&window) {
-        return Ok(state.registry.list());
+        return Ok(tools);
     }
-    Ok(native_tool_catalog(&state.registry))
+    Ok(native_tool_catalog_from_tools(tools))
 }
 
 #[tauri::command]
