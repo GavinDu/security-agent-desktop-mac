@@ -724,7 +724,8 @@ mod tests {
                                 "name":"wait",
                                 "inputSchema":{"type":"object","additionalProperties":false}
                             }]}
-                        })).into_response(),
+                        }))
+                        .into_response(),
                         "tools/call" => {
                             seen.fetch_add(1, Ordering::SeqCst);
                             request_started.notify_one();
