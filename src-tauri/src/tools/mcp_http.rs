@@ -700,6 +700,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn canceled_owned_tool_call_permanently_closes_transport_admission() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let started = Arc::new(Notify::new());
+        let request_started = started.clone();
+        let router = Router::new().route(
+            "/mcp",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen.clone();
+                let request_started = request_started.clone();
+                async move {
+                    let id = body["id"].as_u64().unwrap_or_default();
+                    match body["method"].as_str().unwrap() {
+                        "initialize" => Json(initialized()).into_response(),
+                        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                        "tools/list" => Json(json!({
+                            "jsonrpc":"2.0","id":id,
+                            "result":{"tools":[{
+                                "name":"wait",
+                                "inputSchema":{"type":"object","additionalProperties":false}
+                            }]}
+                        })).into_response(),
+                        "tools/call" => {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                            request_started.notify_one();
+                            std::future::pending::<axum::response::Response>().await
+                        }
+                        _ => panic!("unexpected method"),
+                    }
+                }
+            }),
+        );
+        let (address, task) = fixture(router).await;
+        let gate = ApprovalGate::new(Default::default());
+        let mut owner = OwnedHttpConnector::connect("fixture".into(), address, gate)
+            .await
+            .unwrap();
+        owner.set_policy("fixture__wait", McpPolicy::Auto).unwrap();
+
+        {
+            let call = owner.call("fixture__wait", json!({}));
+            tokio::pin!(call);
+            tokio::select! {
+                _ = started.notified() => {},
+                result = &mut call => panic!("call unexpectedly completed: {result:?}"),
+            }
+        }
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            owner.call("fixture__wait", json!({})).await,
+            Err(HttpMcpError::Closed),
+            "dropping an in-flight call must not restore admission"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn owned_http_tool_failure_recovery_requires_fresh_authorization() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = Arc::new(AtomicUsize::new(0));
