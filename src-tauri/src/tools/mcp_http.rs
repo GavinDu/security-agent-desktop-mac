@@ -548,24 +548,28 @@ mod tests {
         for case in 0..4 {
             let router = Router::new().route(
                 "/mcp",
-                post(move |_headers: HeaderMap| async move {
-                    match case {
-                        0 => Json(initialized()).into_response(),
-                        1 => (
-                            [("content-type", "application/json; charset=utf-8")],
-                            Json(initialized()),
-                        )
-                            .into_response(),
-                        2 => ([("content-type", "text/event-stream")], Json(initialized()))
-                            .into_response(),
-                        _ => {
-                            let mut response = Json(initialized()).into_response();
-                            response.headers_mut().append(
-                                reqwest::header::CONTENT_TYPE,
-                                "application/json".parse().unwrap(),
-                            );
-                            response
-                        }
+                post(move |_headers: HeaderMap, Json(body): Json<Value>| async move {
+                    match body["method"].as_str().unwrap() {
+                        "initialize" => match case {
+                            0 => Json(initialized()).into_response(),
+                            1 => (
+                                [("content-type", "application/json; charset=utf-8")],
+                                Json(initialized()),
+                            )
+                                .into_response(),
+                            2 => ([("content-type", "text/event-stream")], Json(initialized()))
+                                .into_response(),
+                            _ => {
+                                let mut response = Json(initialized()).into_response();
+                                response.headers_mut().append(
+                                    reqwest::header::CONTENT_TYPE,
+                                    "application/json".parse().unwrap(),
+                                );
+                                response
+                            }
+                        },
+                        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                        _ => panic!("unexpected method"),
                     }
                 }),
             );
