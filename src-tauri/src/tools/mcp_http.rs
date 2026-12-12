@@ -548,7 +548,7 @@ mod tests {
         for case in 0..4 {
             let router = Router::new().route(
                 "/mcp",
-                post(move |headers: HeaderMap| async move {
+                post(move |_headers: HeaderMap| async move {
                     match case {
                         0 => Json(initialized()).into_response(),
                         1 => (
