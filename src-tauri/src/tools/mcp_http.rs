@@ -469,7 +469,7 @@ mod tests {
         let router = Router::new().route("/mcp",post(|headers: HeaderMap, Json(body): Json<Value>| async move {
             assert!(!headers.contains_key("authorization"));
             assert!(!headers.contains_key("cookie"));
-            assert_eq!(headers["accept"],"application/json, text/event-stream");
+            assert_eq!(headers["accept"],"application/json");
             match body["method"].as_str().unwrap() {
                 "initialize" => {
                     assert!(!headers.contains_key("mcp-protocol-version"));
