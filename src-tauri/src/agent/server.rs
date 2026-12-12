@@ -598,8 +598,7 @@ async fn list_tools(
             tools.extend_from_slice(external);
             tools.retain(|tool| {
                 let name = tool["function"]["name"].as_str().unwrap_or_default();
-                !tunnel_shell_forbidden(source, name)
-                        && !tunnel_file_read_forbidden(source, name)
+                !tunnel_shell_forbidden(source, name) && !tunnel_file_read_forbidden(source, name)
             });
             bounded_tools_response(&tools)
         }) {
@@ -614,8 +613,7 @@ async fn list_tools(
     };
     tools.retain(|tool| {
         let name = tool["function"]["name"].as_str().unwrap_or_default();
-        !tunnel_shell_forbidden(source, name)
-                        && !tunnel_file_read_forbidden(source, name)
+        !tunnel_shell_forbidden(source, name) && !tunnel_file_read_forbidden(source, name)
     });
     Json(json!({"tools":tools})).into_response()
 }
