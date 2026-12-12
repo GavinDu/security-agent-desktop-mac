@@ -556,10 +556,7 @@ mod tests {
                             Json(initialized()),
                         )
                             .into_response(),
-                        2 => (
-                            [("content-type", "text/event-stream")],
-                            Json(initialized()),
-                        )
+                        2 => ([("content-type", "text/event-stream")], Json(initialized()))
                             .into_response(),
                         _ => {
                             let mut response = Json(initialized()).into_response();
