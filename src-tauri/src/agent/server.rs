@@ -536,13 +536,6 @@ fn delivery_error(error: String) -> Response {
 
 const MAX_WORKSPACE_CATALOG_RESPONSE_BYTES: usize = 512 * 1024;
 
-fn retain_tools_allowed_for_source(tools: &mut Vec<Value>, source: SocketAddr) {
-    tools.retain(|tool| {
-        let name = tool["function"]["name"].as_str().unwrap_or_default();
-        !tunnel_shell_forbidden(source, name) && !tunnel_file_read_forbidden(source, name)
-    });
-}
-
 fn bounded_tools_response(tools: &[Value]) -> Result<Response, ()> {
     let bytes = serde_json::to_vec(&json!({"tools":tools})).map_err(|_| ())?;
     if bytes.len() > MAX_WORKSPACE_CATALOG_RESPONSE_BYTES {
@@ -585,7 +578,10 @@ async fn list_tools(
             Ok(None) => {
                 // Dormant is the safe startup state: never fall back to the
                 // separate staged AgentState MCP authority.
-                retain_tools_allowed_for_source(&mut tools, source);
+                tools.retain(|tool| {
+                    let name = tool["function"]["name"].as_str().unwrap_or_default();
+                    !tunnel_shell_forbidden(source, name) && !tunnel_file_read_forbidden(source, name)
+                });
                 return bounded_tools_response(&tools)
                     .unwrap_or_else(|_| unavailable_catalog_response());
             }
@@ -599,7 +595,10 @@ async fn list_tools(
         // vector must never outlive the session/epoch publication check.
         return match receipt.publish(|external| {
             tools.extend_from_slice(external);
-            retain_tools_allowed_for_source(&mut tools, source);
+            tools.retain(|tool| {
+                let name = tool["function"]["name"].as_str().unwrap_or_default();
+                !tunnel_shell_forbidden(source, name) && !tunnel_file_read_forbidden(source, name)
+            });
             bounded_tools_response(&tools)
         }) {
             Ok(Ok(response)) => response,
@@ -611,7 +610,10 @@ async fn list_tools(
         Ok(tools) => tools,
         Err(_) => return unavailable_catalog_response(),
     };
-    retain_tools_allowed_for_source(&mut tools, source);
+    tools.retain(|tool| {
+        let name = tool["function"]["name"].as_str().unwrap_or_default();
+        !tunnel_shell_forbidden(source, name) && !tunnel_file_read_forbidden(source, name)
+    });
     Json(json!({"tools":tools})).into_response()
 }
 
