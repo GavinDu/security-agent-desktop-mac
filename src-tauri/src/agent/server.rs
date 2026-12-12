@@ -830,12 +830,10 @@ mod tests {
         use crate::settings::workspace_worker::{WorkspaceHost, WorkspaceWorker};
 
         let directory = tempfile::tempdir().unwrap();
-        let worker = WorkspaceWorker::start(
-            directory.path().join("workspace"),
-            EmptyCredentialStore,
-        )
-        .await
-        .unwrap();
+        let worker =
+            WorkspaceWorker::start(directory.path().join("workspace"), EmptyCredentialStore)
+                .await
+                .unwrap();
         let host = WorkspaceHost::new(worker);
         let client = host.client().unwrap();
         assert!(client.current_signal().unwrap().is_none());
@@ -851,10 +849,7 @@ mod tests {
         let mut request = Request::builder()
             .uri("/tools")
             .header("host", "127.0.0.1:8080")
-            .header(
-                "authorization",
-                "Bearer dormant-workspace-catalog-token",
-            )
+            .header("authorization", "Bearer dormant-workspace-catalog-token")
             .body(Body::empty())
             .unwrap();
         request
