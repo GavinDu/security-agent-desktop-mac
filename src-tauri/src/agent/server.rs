@@ -849,6 +849,30 @@ mod tests {
             AgentSettings::default(),
         )
         .unwrap();
+        // Prove the dormant worker path never leaks the separate staged
+        // AgentState MCP authority, even when that authority has visible tools.
+        state
+            .mcp_authority
+            .replace(
+                "fixture",
+                vec![crate::tools::mcp_catalog::McpDescriptor {
+                    name: "external".into(),
+                    description: Some("must remain hidden while dormant".into()),
+                    input_schema: json!({
+                        "type":"object",
+                        "properties":{},
+                        "additionalProperties":false
+                    }),
+                }],
+            )
+            .unwrap();
+        state
+            .mcp_authority
+            .set_policy(
+                "fixture__external",
+                crate::tools::mcp_catalog::McpPolicy::Ask,
+            )
+            .unwrap();
         state.install_workspace_client(client).unwrap();
         let app = router(state);
         let mut request = Request::builder()
@@ -874,6 +898,7 @@ mod tests {
             .collect();
         assert!(names.contains(&"bash__run"));
         assert!(names.contains(&"filesystem__read_file"));
+        assert!(!names.contains(&"fixture__external"));
         assert!(names.iter().all(|name| !name.starts_with("fixture__")));
 
         let mut worker = host.take_for_shutdown().unwrap();
