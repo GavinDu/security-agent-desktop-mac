@@ -1,6 +1,9 @@
-//! Restricted Streamable HTTP JSON subset. Trusted numeric IPv4 loopback
-//! only; no credentials, session IDs, SSE, GET stream, or external TLS.
-//! Not a production route and never falls back to a different transport.
+//! Restricted Streamable HTTP profile for protocol version `2025-06-18`.
+//! Supports JSON-only POST initialize, notifications/initialized (empty 202),
+//! tools/list and tools/call (200 application/json). Trusted numeric IPv4
+//! loopback only; no credentials, server session IDs, SSE, GET stream, OAuth,
+//! or external TLS. This is not full Streamable HTTP interoperability, is not
+//! a production route, and never falls back to a different transport.
 use super::{
     approvals::{ApprovalEpoch, ApprovalGate},
     mcp_catalog::{McpAuthority, McpCatalog, McpDescriptor, McpPolicy},
@@ -539,6 +542,32 @@ mod tests {
                 1 => assert_eq!(result.err(), Some(HttpMcpError::Protocol)),
                 _ => assert_eq!(result.err(), Some(HttpMcpError::Oversize)),
             }
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_rejects_unsupported_protocol_and_missing_tools_capability() {
+        for invalid in [
+            json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}),
+            json!({"protocolVersion":PROTOCOL,"capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}),
+        ] {
+            let router = Router::new().route(
+                "/mcp",
+                post(move |_headers: HeaderMap, Json(body): Json<Value>| {
+                    let invalid = invalid.clone();
+                    async move {
+                        assert_eq!(body["method"], "initialize");
+                        Json(json!({"jsonrpc":"2.0","id":body["id"],"result":invalid}))
+                            .into_response()
+                    }
+                }),
+            );
+            let (address, task) = fixture(router).await;
+            assert_eq!(
+                HttpDiscovery::connect(address).await.err(),
+                Some(HttpMcpError::Protocol)
+            );
             task.abort();
         }
     }
