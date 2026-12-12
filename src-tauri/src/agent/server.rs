@@ -794,6 +794,93 @@ mod tests {
     use tower::ServiceExt;
 
     #[cfg(unix)]
+    struct EmptyCredentialStore;
+
+    #[cfg(unix)]
+    impl crate::account_credentials::Store for EmptyCredentialStore {
+        fn read(
+            &self,
+            _service: &str,
+            _account: &str,
+        ) -> Result<String, crate::account_credentials::CredentialError> {
+            Err(crate::account_credentials::CredentialError::Missing)
+        }
+
+        fn write(
+            &self,
+            _service: &str,
+            _account: &str,
+            _value: &str,
+        ) -> Result<(), crate::account_credentials::CredentialError> {
+            Ok(())
+        }
+
+        fn delete(
+            &self,
+            _service: &str,
+            _account: &str,
+        ) -> Result<(), crate::account_credentials::CredentialError> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dormant_workspace_http_catalog_exposes_only_local_builtins() {
+        use crate::settings::workspace_worker::{WorkspaceHost, WorkspaceWorker};
+
+        let directory = tempfile::tempdir().unwrap();
+        let worker = WorkspaceWorker::start(
+            directory.path().join("workspace"),
+            EmptyCredentialStore,
+        )
+        .await
+        .unwrap();
+        let host = WorkspaceHost::new(worker);
+        let client = host.client().unwrap();
+        assert!(client.current_signal().unwrap().is_none());
+
+        let state = AgentState::new(
+            "dormant-workspace-catalog-token".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        state.install_workspace_client(client).unwrap();
+        let app = router(state);
+        let mut request = Request::builder()
+            .uri("/tools")
+            .header("host", "127.0.0.1:8080")
+            .header(
+                "authorization",
+                "Bearer dormant-workspace-catalog-token",
+            )
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41000))));
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let names: Vec<_> = value["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"bash__run"));
+        assert!(names.contains(&"filesystem__read_file"));
+        assert!(names.iter().all(|name| !name.starts_with("fixture__")));
+
+        let mut worker = host.take_for_shutdown().unwrap();
+        worker.stop().await.unwrap();
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn shell_http_first_frame_denies_retired_epoch_on_both_routes() {
         let dir = tempfile::tempdir().unwrap();
