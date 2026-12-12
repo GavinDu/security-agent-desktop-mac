@@ -510,7 +510,9 @@ mod tests {
                 "/mcp",
                 post(move |headers: HeaderMap| async move {
                     assert_eq!(
-                        headers.get(reqwest::header::ACCEPT).and_then(|value| value.to_str().ok()),
+                        headers
+                            .get(reqwest::header::ACCEPT)
+                            .and_then(|value| value.to_str().ok()),
                         Some("application/json")
                     );
                     match case {
