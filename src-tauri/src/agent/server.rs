@@ -534,24 +534,84 @@ fn delivery_error(error: String) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response()
 }
 
-async fn list_tools(
-    ConnectInfo(source): ConnectInfo<SocketAddr>,
-    State(state): State<Arc<AgentState>>,
-) -> Response {
-    let mut tools = match state.tool_catalog() {
-        Ok(tools) => tools,
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error":"MCP catalog unavailable"})),
-            )
-                .into_response();
-        }
-    };
+const MAX_WORKSPACE_CATALOG_RESPONSE_BYTES: usize = 512 * 1024;
+
+fn retain_tools_allowed_for_source(tools: &mut Vec<Value>, source: SocketAddr) {
     tools.retain(|tool| {
         let name = tool["function"]["name"].as_str().unwrap_or_default();
         !tunnel_shell_forbidden(source, name) && !tunnel_file_read_forbidden(source, name)
     });
+}
+
+fn bounded_tools_response(tools: &[Value]) -> Result<Response, ()> {
+    let bytes = serde_json::to_vec(&json!({"tools":tools})).map_err(|_| ())?;
+    if bytes.len() > MAX_WORKSPACE_CATALOG_RESPONSE_BYTES {
+        return Err(());
+    }
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+fn unavailable_catalog_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"error":"MCP catalog unavailable"})),
+    )
+        .into_response()
+}
+
+async fn list_tools(
+    ConnectInfo(source): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AgentState>>,
+) -> Response {
+    #[cfg(unix)]
+    if let Some(client) = match state.workspace_client() {
+        Ok(client) => client,
+        Err(_) => return unavailable_catalog_response(),
+    } {
+        // Snapshot only local built-ins before awaiting the worker. No
+        // synchronous lock is retained across the asynchronous receipt request.
+        let mut tools = state.registry.list();
+        let signal = match client.current_signal() {
+            Ok(Some(signal)) => signal,
+            Ok(None) => {
+                // Dormant is the safe startup state: never fall back to the
+                // separate staged AgentState MCP authority.
+                retain_tools_allowed_for_source(&mut tools, source);
+                return bounded_tools_response(&tools)
+                    .unwrap_or_else(|_| unavailable_catalog_response());
+            }
+            Err(_) => return unavailable_catalog_response(),
+        };
+        let receipt = match client.catalog_receipt(signal.session()).await {
+            Ok(receipt) => receipt,
+            Err(_) => return unavailable_catalog_response(),
+        };
+        // Serialize inside the exact receipt fence. A copied descriptor
+        // vector must never outlive the session/epoch publication check.
+        return match receipt.publish(|external| {
+            tools.extend_from_slice(external);
+            retain_tools_allowed_for_source(&mut tools, source);
+            bounded_tools_response(&tools)
+        }) {
+            Ok(Ok(response)) => response,
+            _ => unavailable_catalog_response(),
+        };
+    }
+
+    let mut tools = match state.tool_catalog() {
+        Ok(tools) => tools,
+        Err(_) => return unavailable_catalog_response(),
+    };
+    retain_tools_allowed_for_source(&mut tools, source);
     Json(json!({"tools":tools})).into_response()
 }
 
