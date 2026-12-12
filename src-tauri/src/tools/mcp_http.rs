@@ -128,10 +128,7 @@ impl HttpDiscovery {
             .client
             .post(&self.endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(
-                reqwest::header::ACCEPT,
-                "application/json, text/event-stream",
-            )
+            .header(reqwest::header::ACCEPT, "application/json")
             .body(body);
         if self.initialized {
             request = request.header("MCP-Protocol-Version", PROTOCOL);
@@ -472,7 +469,7 @@ mod tests {
         let router = Router::new().route("/mcp",post(|headers: HeaderMap, Json(body): Json<Value>| async move {
             assert!(!headers.contains_key("authorization"));
             assert!(!headers.contains_key("cookie"));
-            assert_eq!(headers["accept"],"application/json, text/event-stream");
+            assert_eq!(headers["accept"],"application/json");
             match body["method"].as_str().unwrap() {
                 "initialize" => {
                     assert!(!headers.contains_key("mcp-protocol-version"));
@@ -511,7 +508,13 @@ mod tests {
         for case in 0..4 {
             let router = Router::new().route(
                 "/mcp",
-                post(move || async move {
+                post(move |headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers
+                            .get(reqwest::header::ACCEPT)
+                            .and_then(|value| value.to_str().ok()),
+                        Some("application/json")
+                    );
                     match case {
                         0 => ([("mcp-session-id", "private")], Json(initialized())).into_response(),
                         1 => ([("content-type", "text/event-stream")], "data: private")
