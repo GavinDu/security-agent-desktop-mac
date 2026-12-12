@@ -544,6 +544,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initialize_requires_one_json_content_type() {
+        for case in 0..4 {
+            let router = Router::new().route(
+                "/mcp",
+                post(move |headers: HeaderMap| async move {
+                    match case {
+                        0 => Json(initialized()).into_response(),
+                        1 => (
+                            [("content-type", "application/json; charset=utf-8")],
+                            Json(initialized()),
+                        )
+                            .into_response(),
+                        2 => (
+                            [("content-type", "text/event-stream")],
+                            Json(initialized()),
+                        )
+                            .into_response(),
+                        _ => {
+                            let mut response = Json(initialized()).into_response();
+                            response.headers_mut().append(
+                                reqwest::header::CONTENT_TYPE,
+                                "application/json".parse().unwrap(),
+                            );
+                            response
+                        }
+                    }
+                }),
+            );
+            let (address, task) = fixture(router).await;
+            let result = HttpDiscovery::connect(address).await;
+            match case {
+                0 | 1 => assert!(result.is_ok(), "valid JSON media type case {case}"),
+                2 | 3 => assert_eq!(result.err(), Some(HttpMcpError::Protocol)),
+                _ => unreachable!(),
+            }
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn refuses_session_sse_redirect_and_duplicate_keys() {
         for case in 0..4 {
             let router = Router::new().route(
