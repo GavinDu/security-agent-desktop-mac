@@ -128,10 +128,7 @@ impl HttpDiscovery {
             .client
             .post(&self.endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(
-                reqwest::header::ACCEPT,
-                "application/json, text/event-stream",
-            )
+            .header(reqwest::header::ACCEPT, "application/json")
             .body(body);
         if self.initialized {
             request = request.header("MCP-Protocol-Version", PROTOCOL);
