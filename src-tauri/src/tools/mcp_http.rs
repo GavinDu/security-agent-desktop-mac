@@ -504,6 +504,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notification_ack_requires_empty_accepted_response() {
+        for case in 0..3 {
+            let router = Router::new().route(
+                "/mcp",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(
+                        headers
+                            .get(reqwest::header::ACCEPT)
+                            .and_then(|value| value.to_str().ok()),
+                        Some("application/json")
+                    );
+                    match body["method"].as_str().unwrap() {
+                        "initialize" => Json(initialized()).into_response(),
+                        "notifications/initialized" => match case {
+                            0 => StatusCode::ACCEPTED.into_response(),
+                            1 => StatusCode::OK.into_response(),
+                            _ => (StatusCode::ACCEPTED, "unexpected notification body")
+                                .into_response(),
+                        },
+                        _ => panic!("unexpected method"),
+                    }
+                }),
+            );
+            let (address, task) = fixture(router).await;
+            let result = HttpDiscovery::connect(address).await;
+            match case {
+                0 => assert!(result.is_ok(), "empty 202 notification ack must be accepted"),
+                1 => assert_eq!(result.err(), Some(HttpMcpError::Protocol)),
+                _ => assert_eq!(result.err(), Some(HttpMcpError::Oversize)),
+            }
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn refuses_session_sse_redirect_and_duplicate_keys() {
         for case in 0..4 {
             let router = Router::new().route(
