@@ -82,6 +82,10 @@ pub struct AgentState {
     pub registry: Arc<ToolRegistry>,
     /// One worker-owned MCP policy/catalog authority shared by native and HTTP discovery.
     pub(crate) mcp_authority: Arc<McpAuthority>,
+    /// Trusted worker capability installed once after WorkspaceWorker startup.
+    /// It never owns account identity or connector lifecycle.
+    #[cfg(unix)]
+    workspace_client: std::sync::RwLock<Option<crate::settings::workspace_worker::WorkspaceClient>>,
     pub(crate) local_model: Option<local_model::LocalModelProvider>,
     pub gate: Arc<ApprovalGate>,
     pub dispatch_permits: Arc<Semaphore>,
@@ -218,6 +222,8 @@ impl AgentState {
             bind,
             registry,
             mcp_authority: Arc::new(McpAuthority::default()),
+            #[cfg(unix)]
+            workspace_client: std::sync::RwLock::new(None),
             local_model,
             gate,
             dispatch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_REQUESTS)),
@@ -248,6 +254,34 @@ impl AgentState {
             .map_err(|_| "MCP catalog unavailable".to_owned())?;
         tools.extend(mcp);
         Ok(tools)
+    }
+
+    /// Install the existing worker's bounded command capability exactly once.
+    /// The client is a request lease, not a second owner or renderer-controlled input.
+    #[cfg(unix)]
+    pub(crate) fn install_workspace_client(
+        &self,
+        client: crate::settings::workspace_worker::WorkspaceClient,
+    ) -> Result<(), String> {
+        let mut slot = self
+            .workspace_client
+            .write()
+            .map_err(|_| "Workspace capability unavailable")?;
+        if slot.is_some() {
+            return Err("Workspace capability already installed".into());
+        }
+        *slot = Some(client);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn workspace_client(
+        &self,
+    ) -> Result<Option<crate::settings::workspace_worker::WorkspaceClient>, String> {
+        self.workspace_client
+            .read()
+            .map(|slot| slot.clone())
+            .map_err(|_| "Workspace capability unavailable".into())
     }
 
     /// Terminal only: this AgentState incarnation never reopens. The

@@ -193,8 +193,17 @@ pub fn run() {
                     &state,
                 ))
                 .map_err(std::io::Error::other)?;
-                // No account activation, migration, or public workspace command.
+                // Inject only the worker's bounded request capability. The worker
+                // remains dormant until a trusted account-selection flow consumes
+                // an activation offer; no identity is inferred here.
                 app.manage(WorkspaceHost::new(worker));
+                let client = app
+                    .state::<WorkspaceHost>()
+                    .client()
+                    .map_err(std::io::Error::other)?;
+                state
+                    .install_workspace_client(client)
+                    .map_err(std::io::Error::other)?;
                 app.manage(tools::native_approval::ApprovalTickets::default());
                 app.manage(tools::native_catalog::CatalogTickets::new(&native_host));
             }

@@ -534,19 +534,82 @@ fn delivery_error(error: String) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response()
 }
 
+const MAX_WORKSPACE_CATALOG_RESPONSE_BYTES: usize = 512 * 1024;
+
+fn bounded_tools_response(tools: &[Value]) -> Result<Response, ()> {
+    let bytes = serde_json::to_vec(&json!({"tools":tools})).map_err(|_| ())?;
+    if bytes.len() > MAX_WORKSPACE_CATALOG_RESPONSE_BYTES {
+        return Err(());
+    }
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+fn unavailable_catalog_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"error":"MCP catalog unavailable"})),
+    )
+        .into_response()
+}
+
 async fn list_tools(
     ConnectInfo(source): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AgentState>>,
 ) -> Response {
+    #[cfg(unix)]
+    if let Some(client) = match state.workspace_client() {
+        Ok(client) => client,
+        Err(_) => return unavailable_catalog_response(),
+    } {
+        // Snapshot only local built-ins before awaiting the worker. No
+        // synchronous lock is retained across the asynchronous receipt request.
+        let mut tools = state.registry.list();
+        let signal = match client.current_signal() {
+            Ok(Some(signal)) => signal,
+            Ok(None) => {
+                // Dormant is the safe startup state: never fall back to the
+                // separate staged AgentState MCP authority.
+                tools.retain(|tool| {
+                    let name = tool["function"]["name"].as_str().unwrap_or_default();
+                    !tunnel_shell_forbidden(source, name)
+                        && !tunnel_file_read_forbidden(source, name)
+                });
+                return bounded_tools_response(&tools)
+                    .unwrap_or_else(|_| unavailable_catalog_response());
+            }
+            Err(_) => return unavailable_catalog_response(),
+        };
+        let receipt = match client.catalog_receipt(signal.session()).await {
+            Ok(receipt) => receipt,
+            Err(_) => return unavailable_catalog_response(),
+        };
+        // Serialize inside the exact receipt fence. A copied descriptor
+        // vector must never outlive the session/epoch publication check.
+        return match receipt.publish(|external| {
+            tools.extend_from_slice(external);
+            tools.retain(|tool| {
+                let name = tool["function"]["name"].as_str().unwrap_or_default();
+                !tunnel_shell_forbidden(source, name) && !tunnel_file_read_forbidden(source, name)
+            });
+            bounded_tools_response(&tools)
+        }) {
+            Ok(Ok(response)) => response,
+            _ => unavailable_catalog_response(),
+        };
+    }
+
     let mut tools = match state.tool_catalog() {
         Ok(tools) => tools,
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error":"MCP catalog unavailable"})),
-            )
-                .into_response();
-        }
+        Err(_) => return unavailable_catalog_response(),
     };
     tools.retain(|tool| {
         let name = tool["function"]["name"].as_str().unwrap_or_default();
@@ -732,6 +795,112 @@ mod tests {
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    #[cfg(unix)]
+    struct EmptyCredentialStore;
+
+    #[cfg(unix)]
+    impl crate::account_credentials::Store for EmptyCredentialStore {
+        fn read(
+            &self,
+            _service: &str,
+            _account: &str,
+        ) -> Result<String, crate::account_credentials::CredentialError> {
+            Err(crate::account_credentials::CredentialError::Missing)
+        }
+
+        fn write(
+            &self,
+            _service: &str,
+            _account: &str,
+            _value: &str,
+        ) -> Result<(), crate::account_credentials::CredentialError> {
+            Ok(())
+        }
+
+        fn delete(
+            &self,
+            _service: &str,
+            _account: &str,
+        ) -> Result<(), crate::account_credentials::CredentialError> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dormant_workspace_http_catalog_exposes_only_local_builtins() {
+        use crate::settings::workspace_worker::{WorkspaceHost, WorkspaceWorker};
+
+        let directory = tempfile::tempdir().unwrap();
+        let worker = WorkspaceWorker::start(directory.path().to_owned(), EmptyCredentialStore)
+            .await
+            .unwrap();
+        let host = WorkspaceHost::new(worker);
+        let client = host.client().unwrap();
+        assert!(client.current_signal().unwrap().is_none());
+
+        let state = AgentState::new(
+            "dormant-workspace-catalog-token".into(),
+            "127.0.0.1:8080".parse().unwrap(),
+            AgentSettings::default(),
+        )
+        .unwrap();
+        // Prove the dormant worker path never leaks the separate staged
+        // AgentState MCP authority, even when that authority has visible tools.
+        state
+            .mcp_authority
+            .replace(
+                "fixture",
+                vec![crate::tools::mcp_catalog::McpDescriptor {
+                    name: "external".into(),
+                    description: Some("must remain hidden while dormant".into()),
+                    input_schema: json!({
+                        "type":"object",
+                        "properties":{},
+                        "additionalProperties":false
+                    }),
+                }],
+            )
+            .unwrap();
+        state
+            .mcp_authority
+            .set_policy(
+                "fixture__external",
+                crate::tools::mcp_catalog::McpPolicy::Ask,
+            )
+            .unwrap();
+        state.install_workspace_client(client).unwrap();
+        let app = router(state);
+        let mut request = Request::builder()
+            .uri("/tools")
+            .header("host", "127.0.0.1:8080")
+            .header("authorization", "Bearer dormant-workspace-catalog-token")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41000))));
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let names: Vec<_> = value["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"bash__run"));
+        assert!(names.contains(&"filesystem__read_file"));
+        assert!(!names.contains(&"fixture__external"));
+        assert!(names.iter().all(|name| !name.starts_with("fixture__")));
+
+        let mut worker = host.take_for_shutdown().unwrap();
+        worker.stop().await.unwrap();
+    }
 
     #[cfg(unix)]
     #[tokio::test]
