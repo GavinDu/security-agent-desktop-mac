@@ -834,7 +834,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let worker =
-            WorkspaceWorker::start(directory.path().join("workspace"), EmptyCredentialStore)
+            WorkspaceWorker::start(directory.path().to_owned(), EmptyCredentialStore)
                 .await
                 .unwrap();
         let host = WorkspaceHost::new(worker);
