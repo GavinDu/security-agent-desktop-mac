@@ -833,10 +833,9 @@ mod tests {
         use crate::settings::workspace_worker::{WorkspaceHost, WorkspaceWorker};
 
         let directory = tempfile::tempdir().unwrap();
-        let worker =
-            WorkspaceWorker::start(directory.path().to_owned(), EmptyCredentialStore)
-                .await
-                .unwrap();
+        let worker = WorkspaceWorker::start(directory.path().to_owned(), EmptyCredentialStore)
+            .await
+            .unwrap();
         let host = WorkspaceHost::new(worker);
         let client = host.client().unwrap();
         assert!(client.current_signal().unwrap().is_none());
